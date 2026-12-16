@@ -1,0 +1,112 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <iterator>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace spiral {
+struct Directory;
+enum class CleanupGroup : uint8_t { None, Cache, Dependencies, Build, Logs, Protected };
+struct Entry {
+    uint64_t bytes = 0, inode = 0, end = 0;
+    uint32_t accessed = 0, modified = 0;
+    std::unique_ptr<Directory> folder;
+    uint32_t nameOffset = 0;
+    bool linked = false, regular = true;
+    uint16_t linkCount = 0;
+};
+struct Directory {
+    Directory() = default;
+    Directory(const Directory &) = delete;
+    Directory &operator=(const Directory &) = delete;
+    Directory *parent = nullptr;
+    size_t nameOffset = 0;
+    uint64_t inode = 0, bytes = 0, descendants = 0;
+    uint32_t newest = 0, lastModified = 0;
+    std::vector<char> names;
+    std::vector<Entry> items;
+    bool hasLinks = false, unread = false;
+    CleanupGroup cleanup = CleanupGroup::None;
+    uint8_t band = 0;
+    const char *name(const Entry &e) const { return names.data() + e.nameOffset; }
+};
+CleanupGroup classify(std::string_view path, CleanupGroup inherited);
+CleanupGroup rootGroup(std::string_view path);
+struct Progress {
+    std::atomic<bool> cancel{false};
+    std::atomic<uint64_t> entries{0}, skipped{0};
+};
+class Journal;
+struct Scan {
+    std::shared_ptr<Journal> journal;
+    bool needsFullScan = false;
+    uint64_t skipped = 0;
+    std::string strategy;
+    std::string path, error;
+    uint64_t device = 0, available = 0, capacity = 0;
+    Directory root;
+};
+std::unique_ptr<Scan> scan(const std::string &absolutePath, Progress &progress, unsigned workers = 0);
+std::shared_ptr<Scan> reindex(std::shared_ptr<Scan> previous, Progress &progress, unsigned workers = 0);
+std::unique_ptr<Directory> removeEntry(Directory &owner, const Entry *item);
+std::string logPath();
+void logEvent(bool enabled, const std::string &event, const std::string &detail);
+std::string pathOf(const Scan &s, const Directory &dir, const Entry *item = nullptr);
+bool stillMatches(const Scan &s, const Directory &dir, const Entry &item);
+inline bool containsLinks(const Entry &e) {
+    return e.linked || (e.folder && e.folder->hasLinks);
+}
+
+struct Rect {
+    double x, y, w, h;
+};
+struct Tile {
+    Rect rect;
+    const Directory *owner;
+    const Entry *entry;
+    bool header;
+    uint32_t count = 1, first = 0;
+    uint64_t bytes() const;
+};
+enum class Overlay { Kind, LastUsed, Cleanup, Folder, Size, Modified };
+struct Palette {
+    const char *key, *title, *help;
+};
+inline constexpr Palette palettes[] = {
+    {"kind", "File Type", "Group files by extension."},
+    {"access", "Last Access", "Warmer colors show older access times. Some disks rarely update these dates."},
+    {"cleanup", "Cleanup Hints",
+     "Review caches, build output, dependencies and older temporary files before removal."},
+    {"folder", "Folder", "Each folder in this view gives its color to all its contents."},
+    {"size", "Size on Disk", "Warmer colors show larger allocations."},
+    {"modified", "Last Modified", "Warmer colors show older files. Folders use the newest file inside."},
+};
+inline const Palette &palette(Overlay mode) {
+    return palettes[static_cast<size_t>(mode)];
+}
+unsigned colorOf(const Directory &dir, const Entry &e, Overlay mode, int64_t now, const Directory *view = nullptr);
+struct Settings {
+    unsigned workers = 0;
+    Overlay overlay = Overlay::Kind;
+    bool logging = false;
+};
+std::string overlayHint(const Directory &dir, const Entry &e, Overlay mode, int64_t now,
+                        const Directory *view = nullptr);
+std::vector<Tile> layout(const Directory &dir, Rect bounds);
+class HitIndex {
+    Rect bounds{};
+    double cell = 48;
+    size_t column(double x) const;
+    size_t row(double y) const;
+    size_t columns = 0, rows = 0;
+    std::vector<std::vector<unsigned>> bins;
+
+  public:
+    void build(const std::vector<Tile> &tiles, Rect rect);
+    const Tile *at(const std::vector<Tile> &tiles, double x, double y) const;
+};
+}
