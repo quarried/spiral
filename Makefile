@@ -1,4 +1,4 @@
-VERSION = 2.1
+VERSION = 2.1.1
 CXXFLAGS ?= -O2
 FLAGS = -std=c++17 -Wall -Wextra -mmacosx-version-min=12.0 -Isrc -Isrc/core $(CXXFLAGS)
 CORE = $(wildcard src/core/*.cpp)

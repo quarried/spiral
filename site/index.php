@@ -43,7 +43,7 @@ if (str_contains($accept, 'text/x-shellscript') ||
 header('Content-Type: text/html; charset=utf-8');
 $nonce = base64_encode(random_bytes(16));
 header("Content-Security-Policy: default-src 'none'; img-src 'self'; style-src 'nonce-$nonce'; script-src 'nonce-$nonce'; frame-ancestors 'none'; base-uri 'none'");
-$curl = $local ? "curl -qfsS --noproxy '*'" : "curl -qfsSL --proto '=https' --tlsv1.2";
+$curl = $local ? "curl -qfsS --noproxy '*'" : "curl -qfsSL --proto '=https'";
 $command = $curl . ' ' . ($base === '/' ? rtrim($url, '/') : $url) . ' | sh';
 ?><!doctype html>
 <html lang="en">

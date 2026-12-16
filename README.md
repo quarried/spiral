@@ -13,7 +13,7 @@
 Run the installer from [disk.cesa.casa](https://disk.cesa.casa) in Terminal. It builds Spiral on your Mac using Xcode 26 or its Command Line Tools.
 
 ```sh
-curl -qfsSL --proto '=https' --tlsv1.2 https://disk.cesa.casa | sh
+curl -qfsSL --proto '=https' https://disk.cesa.casa | sh
 ```
 
 Open Spiral from `~/Applications`. Double-click the folder title to type a path, or press ⇧⌘U to see what’s using space. Choose iTerm2 and other defaults in **Settings → Apps**.

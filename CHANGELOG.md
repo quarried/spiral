@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.1.1
+
+- Shorten the install command so it fits on one line on desktop.
+
 ## 2.1
 
 - Use the same menus in the sidebar, browser and disk map. Double-click a path to edit it, inspect files in separate Get Info windows and choose your preferred apps.
