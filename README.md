@@ -1,12 +1,24 @@
 <div align="center">
-  <img src="assets/spiral.svg" alt="" width="96">
+  <img src="assets/spiral.svg" alt="Spiral logo" width="96">
   <h1>Spiral</h1>
-  <p>A disk usage analyzer for macOS and Linux.</p>
+  <p>A file manager and disk analyzer for macOS.</p>
+
+  [![CI](https://github.com/computatorium/spiral/actions/workflows/ci.yml/badge.svg)](https://github.com/computatorium/spiral/actions/workflows/ci.yml)
+  ![macOS 12+](https://img.shields.io/badge/macOS-12%2B-000000?logo=apple&logoColor=white)
+  [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 </div>
 
-## Install
+## Usage
 
-On macOS, install Xcode 26 or its Command Line Tools. On Linux, install a C++17 compiler, Make, `pkg-config`, and the GTK 4 development files.
+Run the installer from [disk.cesa.casa](https://disk.cesa.casa) in Terminal. It builds Spiral on your Mac using Xcode 26 or its Command Line Tools.
+
+```sh
+curl -qfsSL --proto '=https' --tlsv1.2 https://disk.cesa.casa | sh
+```
+
+Open Spiral from `~/Applications`. Double-click the folder title to type a path, or press ⇧⌘U to see what’s using space. Choose iTerm2 and other defaults in **Settings → Apps**.
+
+### From source
 
 ```sh
 git clone https://github.com/computatorium/spiral
@@ -14,14 +26,12 @@ cd spiral
 sh site/install.sh
 ```
 
-The installer puts `spiral` in `~/.local/bin`. Add that directory to your `PATH` or run `~/.local/bin/spiral` directly.
+Update with `spiral update` or remove with `spiral uninstall`. For a local checkout, pull changes before updating.
 
-Keep the checkout. Run `git pull --ff-only` there, then `spiral update` to rebuild. Remove the app with `spiral uninstall`.
+## Screenshot
 
-## Usage
+![Spiral’s disk map showing the space used by each folder](.github/images/disk-map.png)
 
-Open a folder or run `spiral ~/Downloads`. Each rectangle represents space used on disk. Double-click a folder to look inside.
+## License
 
-Choose **Largest** to find large files or **Types** to group them by extension. Search by name, `ext:zip`, or `>100M`. The palette menu changes what the colors mean. Review cleanup hints before moving anything to the Trash.
-
-![Spiral showing a folder of sample files](docs/spiral.png)
+[MIT](LICENSE)

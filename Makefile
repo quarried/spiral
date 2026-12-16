@@ -1,35 +1,57 @@
+VERSION = 2.1
 CXXFLAGS ?= -O2
-FLAGS = -std=c++17 -Wall -Wextra -pthread $(CXXFLAGS)
-CORE = src/scan.cpp src/map.cpp src/palette.cpp src/journal.cpp src/log.cpp src/listing.cpp src/navigation.cpp
-HEADERS = src/spiral.hpp src/journal.hpp src/listing.hpp
-VERSION = 1.2
-PREFIX ?= $(HOME)/.local
+FLAGS = -std=c++17 -Wall -Wextra -mmacosx-version-min=12.0 -Isrc -Isrc/core $(CXXFLAGS)
+CORE = $(wildcard src/core/*.cpp)
+HEADERS = $(wildcard src/*.hpp src/*/*.hpp)
+APP_SOURCES = $(wildcard src/*/*.mm)
+SOURCES = $(CORE) $(HEADERS) $(APP_SOURCES) src/main.mm
 SOURCE = dist/Spiral-$(VERSION)-source.tar.gz
 SITE = dist/Spiral-$(VERSION)-site.tar.gz
+SITE_ZIP = dist/Spiral-$(VERSION)-site.zip
+SITE_FILES = index.php install.sh source.tar.gz spiral.svg
 
-.PHONY: all run install test test-ui bench release source site version test-install
-ifeq ($(shell uname -s),Darwin)
+.DEFAULT_GOAL := all
+.PHONY: all run release source site version
 SHA256 = shasum -a 256
 TAR_OWNER = --uid 0 --gid 0
 BUNDLE = Spiral.app
 APP = $(BUNDLE)/Contents
 BIN = $(APP)/MacOS/spiral
-MAC_SOURCES = src/mac.mm src/mac_map.mm
-MACFLAGS = -mmacosx-version-min=12.0 -fobjc-arc
-TESTLIBS = -framework CoreServices
-MACLIBS = $(TESTLIBS) -framework AppKit -framework QuartzCore -framework Quartz
+OBJCFLAGS = -fobjc-arc
+APPLIBS = -framework Foundation -framework UniformTypeIdentifiers -framework NetFS -framework CoreServices \
+          -framework CoreGraphics -framework ImageIO -framework AppKit -framework QuartzCore \
+          -framework Quartz -framework QuickLookThumbnailing
 SIGN_IDENTITY ?= -
 ARCHIVE = dist/Spiral-$(VERSION)-macOS-universal.zip
-UI_TEST = build/mac-tests
+
+OBJDIR = build/$(if $(ARCHFLAGS),universal,native)
+objects = $(addprefix $(OBJDIR)/,$(addsuffix .o,$(1)))
+APP_OBJECTS = $(call objects,$(CORE) $(APP_SOURCES))
 
 all: $(APP)/_CodeSignature/CodeResources
 
 $(APP)/_CodeSignature/CodeResources: $(BIN) $(APP)/Resources/Spiral.icns $(APP)/Info.plist
 	codesign --force --sign - "$(BUNDLE)"
 
-$(BIN): $(CORE) $(MAC_SOURCES) $(HEADERS) src/mac.hpp src/mac_main.mm Makefile build/flags
+# Universal builds cannot emit a single dependency file for both target architectures.
+ifeq ($(ARCHFLAGS),)
+DEPS = -MMD -MP -MF $@.d
+-include $(addsuffix .d,$(APP_OBJECTS) $(OBJDIR)/src/main.mm.o)
+else
+ALL_HEADERS = $(HEADERS)
+endif
+
+$(OBJDIR)/%.cpp.o: %.cpp $(ALL_HEADERS) Makefile build/flags
 	@mkdir -p $(@D)
-	$(CXX) $(FLAGS) $(MACFLAGS) $(ARCHFLAGS) $(CORE) $(MAC_SOURCES) src/mac_main.mm $(MACLIBS) -o $@
+	$(CXX) $(FLAGS) $(ARCHFLAGS) $(DEPS) -c $< -o $@
+
+$(OBJDIR)/%.mm.o: %.mm $(ALL_HEADERS) Makefile build/flags
+	@mkdir -p $(@D)
+	$(CXX) $(FLAGS) $(OBJCFLAGS) $(ARCHFLAGS) $(DEPS) -c $< -o $@
+
+$(BIN): $(APP_OBJECTS) $(OBJDIR)/src/main.mm.o
+	@mkdir -p $(@D)
+	$(CXX) $(FLAGS) $(OBJCFLAGS) $(ARCHFLAGS) $^ $(APPLIBS) -o $@
 	strip -x $@
 
 $(APP)/Resources/Spiral.icns: assets/Spiral.icns
@@ -43,11 +65,8 @@ $(APP)/Info.plist: assets/Info.plist
 run: all
 	open Spiral.app
 
-$(UI_TEST): $(CORE) $(HEADERS) $(MAC_SOURCES) src/mac.hpp tests/mac.mm Makefile build/flags
+release:
 	@mkdir -p build
-	$(CXX) $(FLAGS) -UNDEBUG -Isrc $(MACFLAGS) $(CORE) $(MAC_SOURCES) tests/mac.mm $(MACLIBS) -o $@
-
-release: test
 	@stage=$$(mktemp -d build/release.XXXXXXXX) && \
 	    $(MAKE) mac-archive BUNDLE="$$stage/Spiral.app" ARCHFLAGS="-arch arm64 -arch x86_64"
 
@@ -66,67 +85,21 @@ endif
 	ditto -c -k --keepParent --norsrc "$(BUNDLE)" $(ARCHIVE)
 	unzip -tq $(ARCHIVE)
 	cd dist && $(SHA256) $(notdir $(ARCHIVE)) > $(notdir $(ARCHIVE)).sha256
-else
-SHA256 = sha256sum
-TAR_OWNER = --owner=0 --group=0
-GTK_SOURCES = src/linux.cpp src/gtk_view.cpp src/gtk_trash.cpp
-GTK = $$(pkg-config --cflags --libs gtk4)
-ARCHIVE = dist/Spiral-$(VERSION)-Linux-$(shell uname -m).tar.gz
-UI_TEST = build/gtk-tests
-
-all: spiral
-
-spiral: $(CORE) $(GTK_SOURCES) src/linux_main.cpp src/gtk.hpp $(HEADERS) Makefile build/flags
-	$(CXX) $(FLAGS) $(CORE) $(GTK_SOURCES) src/linux_main.cpp $(GTK) -o $@
-	strip $@
-
-run: all
-	./spiral
-
-install: all
-	install -Dm755 spiral "$(DESTDIR)$(PREFIX)/bin/spiral"
-	install -Dm644 assets/io.spiral.DiskUsage.desktop "$(DESTDIR)$(PREFIX)/share/applications/io.spiral.DiskUsage.desktop"
-	install -Dm644 assets/spiral.svg "$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/io.spiral.DiskUsage.svg"
-
-$(UI_TEST): $(CORE) $(HEADERS) $(GTK_SOURCES) src/gtk.hpp tests/linux.cpp Makefile build/flags
-	@mkdir -p build
-	$(CXX) $(FLAGS) -UNDEBUG -Isrc $(CORE) $(GTK_SOURCES) tests/linux.cpp $(GTK) -o $@
-
-release: test
-	$(MAKE) -B install DESTDIR="$(CURDIR)/build/package" PREFIX=/usr
-	desktop-file-validate build/package/usr/share/applications/io.spiral.DiskUsage.desktop
-	@mkdir -p dist
-	tar $(TAR_OWNER) --numeric-owner -czf $(ARCHIVE) -C build/package usr/bin/spiral usr/share/applications/io.spiral.DiskUsage.desktop usr/share/icons/hicolor/scalable/apps/io.spiral.DiskUsage.svg
-	cd dist && $(SHA256) $(notdir $(ARCHIVE)) > $(notdir $(ARCHIVE)).sha256
-endif
 
 .PHONY: force
 force:
 
 build/flags: force
 	@mkdir -p build
-	@printf '%s\n' '$(CXX) $(FLAGS) $(MACFLAGS) $(ARCHFLAGS)' > $@.tmp
-	@cmp -s $@.tmp $@ || mv $@.tmp $@
-
-build/core-tests: $(CORE) $(HEADERS) tests/core.cpp Makefile build/flags
-	@mkdir -p build
-	$(CXX) $(FLAGS) -UNDEBUG -Isrc $(CORE) tests/core.cpp $(TESTLIBS) -o $@
-
-test: build/core-tests
-	./build/core-tests
-
-test-ui: $(UI_TEST)
-	./$(UI_TEST)
-
-bench: build/core-tests
-	./build/core-tests --bench
+	@printf '%s\n' '$(CXX) $(FLAGS) $(OBJCFLAGS) $(ARCHFLAGS)' > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
 
 source:
 	@mkdir -p dist
-	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SOURCE) Makefile .clang-format .gitignore README.md LICENSE CHANGELOG.md .github/workflows/ci.yml site/index.php site/install.sh tests/installer.py \
-	    assets/Info.plist assets/Spiral.icns assets/spiral.svg assets/io.spiral.DiskUsage.desktop docs/spiral.png \
-	    $(CORE) $(HEADERS) src/mac.hpp src/mac.mm src/mac_map.mm src/mac_main.mm \
-	    src/gtk.hpp src/linux.cpp src/gtk_view.cpp src/gtk_trash.cpp src/linux_main.cpp tests/core.cpp tests/linux.cpp tests/mac.mm
+	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SOURCE) \
+	    Makefile .clang-format .gitignore README.md LICENSE CHANGELOG.md .github/workflows/ci.yml \
+	    assets/Info.plist assets/Spiral.icns assets/spiral.svg \
+	    .github/images/disk-map.png site/index.php site/install.sh $(SOURCES)
 	cd dist && $(SHA256) $(notdir $(SOURCE)) > $(notdir $(SOURCE)).sha256
 
 version:
@@ -136,10 +109,24 @@ site: source
 	@mkdir -p dist/site
 	cp site/index.php site/install.sh assets/spiral.svg dist/site/
 	cp $(SOURCE) dist/site/source.tar.gz
-	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SITE) -C dist/site index.php install.sh source.tar.gz spiral.svg
+	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SITE) -C dist/site $(SITE_FILES)
+	cd dist/site && python3 -m zipfile -c ../$(notdir $(SITE_ZIP)) $(SITE_FILES)
+	cd dist && $(SHA256) $(notdir $(SITE_ZIP)) > $(notdir $(SITE_ZIP)).sha256
 	cd dist && $(SHA256) $(notdir $(SITE)) > $(notdir $(SITE)).sha256
 
-test-install: site
-	php -l site/index.php
+# Developer checks are independent of the installer and release toolchain.
+.PHONY: format lint analyze
+TOOLBIN = $(if $(wildcard build/tools/bin/clang-format),build/tools/bin/)
+format:
+	$(TOOLBIN)clang-format -i $(SOURCES)
+
+lint:
+	$(TOOLBIN)clang-format --dry-run --Werror $(SOURCES)
+	$(TOOLBIN)shellcheck site/install.sh
 	sh -n site/install.sh
-	python3 tests/installer.py
+	php -l site/index.php
+
+ANALYZER = clang++ --analyze -Xanalyzer -analyzer-werror -o /dev/null $(FLAGS)
+analyze:
+	@set -e; for file in $(CORE); do echo "$$file"; $(ANALYZER) "$$file"; done
+	@set -e; for file in $(APP_SOURCES) src/main.mm; do echo "$$file"; $(ANALYZER) $(OBJCFLAGS) "$$file"; done

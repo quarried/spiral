@@ -5,12 +5,7 @@ checksum=''
 fail() { printf 'Spiral: %s\n' "$*" >&2; exit 1; }
 
 links() {
-    if [ "$system" = Darwin ]; then
-        "$1" "$HOME/Applications/Spiral.app" "$app/Spiral.app"
-    else
-        "$1" "$share/applications/io.spiral.DiskUsage.desktop" "$app/spiral.desktop"
-        "$1" "$share/icons/hicolor/scalable/apps/io.spiral.DiskUsage.svg" "$app/spiral.svg"
-    fi
+    "$1" "$HOME/Applications/Spiral.app" "$app/Spiral.app"
     "$1" "$HOME/.local/bin/spiral" "$app/cli"
 }
 
@@ -35,34 +30,103 @@ remove_link() {
 
 fetch() {
     case "$1" in
-        https://*) protocol=https ;;
-        http://localhost:*|http://127.0.0.1:*) protocol=http ;;
+        https://*)
+            curl -qfsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --max-redirs 3 \
+                --connect-timeout 15 --max-time 120 "$1" -o "$2" ;;
+        http://localhost:*|http://127.0.0.1:*)
+            # Keep local previews on loopback.
+            authority=${1#http://}
+            port=${authority%%/*}
+            port=${port#*:}
+            case "$port" in ''|*[!0-9]*) fail "Invalid local port." ;; esac
+            curl -qfsSL --proto '=http' --noproxy '*' --resolve "localhost:$port:127.0.0.1" \
+                --max-redirs 0 --connect-timeout 5 --max-time 30 "$1" -o "$2" ;;
         *) fail "Expected an HTTPS installer URL." ;;
     esac
-    curl -qfsSL --proto "=$protocol" --proto-redir "=$protocol" --connect-timeout 15 "$1" -o "$2"
 }
 
 undo_link() {
     if [ -f "$work/added-${2##*/}" ]; then remove_link "$1" "$2"; fi
 }
 
+managed() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ ! -L "$1/.managed" ] && [ -f "$1/.managed" ] &&
+        [ "$(cat "$1/.managed")" = io.spiral.DiskUsage ]
+}
+
+unmodified() {
+    managed "$1" || return 1
+    for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        [ ! -L "$entry" ] || return 1
+        [ -e "$entry" ] || continue
+        case "${entry##*/}" in
+            Spiral.app) [ -d "$entry" ] || return 1 ;;
+            .managed|cli|source|version|.checksums) [ -f "$entry" ] || return 1 ;;
+            *) return 1 ;;
+        esac
+    done
+    codesign --verify --strict "$1/Spiral.app" 2>/dev/null || return 1
+    [ -f "$1/.checksums" ] && [ "$(cat "$1/.checksums")" = "$(cd "$1" && shasum -a 256 cli source version)" ]
+}
+
 cleanup() {
     if [ "$committed" = no ]; then links undo_link; fi
-    if [ -d "$work/previous" ] && [ ! -e "$app" ]; then mv "$work/previous" "$app" || return 1; fi
+    if [ -e "$work/previous" ] || [ -L "$work/previous" ]; then
+        if [ "$restoring" = yes ] && [ "$committed" = no ] && [ ! -e "$app" ] && [ ! -L "$app" ]; then
+            mv "$work/previous" "$app" || return 1
+        elif ! unmodified "$work/previous"; then
+            backup=$(mktemp -d "$share/spiral-backup.XXXXXXXX") || return 1
+            mv "$work/previous" "$backup/spiral-app" || return 1
+            printf 'Saved the previous installation and any extra files in %s\n' "$backup"
+        fi
+    fi
     rm -rf "$work"
-    rmdir "$lock"
+}
+
+begin_change() {
+    lock="$share/.spiral-install.lock"
+    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; }; then
+        fail "Check the installation lock at $lock."
+    fi
+    # The open descriptor owns the lock. A leftover file after a crash is safe.
+    exec 9<>"$lock"
+    /usr/bin/lockf -s -t 0 9 || fail "Another installation is running. Check $lock."
+    work=$(mktemp -d "$share/.spiral.XXXXXXXX")
+    committed=no
+    restoring=no
+    trap cleanup EXIT
+    trap 'exit 1' INT HUP TERM
+}
+
+publish() {
+    # Keep both launch links valid throughout an update. A failed swap leaves
+    # the previous installation in place, including on unsupported volumes.
+    xcrun clang -x c -o "$work/publish" - <<'END_PUBLISH'
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (argc != 3 && argc != 4) return 1;
+    if (renamex_np(argv[1], argv[2], argc == 4 ? RENAME_SWAP : RENAME_EXCL) == 0) return 0;
+    perror("Spiral could not publish the installation");
+    return 1;
+}
+END_PUBLISH
+    if [ -d "$app" ]; then
+        managed "$app" || fail "The installation changed at $app"
+        mv "$stage" "$work/previous"
+        "$work/publish" "$work/previous" "$app" swap
+    else
+        "$work/publish" "$stage" "$app"
+    fi
+    committed=yes
 }
 
 install_app() {
     [ "$(id -u)" != 0 ] || fail "Run without sudo."
+    sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)
+    [ "${sdk%%.*}" -ge 26 ] 2>/dev/null || fail "Install Xcode 26 or its Command Line Tools."
     mkdir -p "$share"
-    lock="$share/.spiral-install.lock"
-    mkdir "$lock" 2>/dev/null || fail "Another installation is running. Check $lock."
-    work=$(mktemp -d "$share/.spiral.XXXXXXXX") || { rmdir "$lock"; exit 1; }
-    committed=no
-    trap cleanup EXIT
-    trap 'exit 1' INT HUP TERM
-    if [ -e "$app" ] || [ -L "$app" ]; then managed || fail "Unrecognized installation at $app"; fi
+    begin_change
+    if [ -e "$app" ] || [ -L "$app" ]; then managed "$app" || fail "Unrecognized installation at $app"; fi
     links check_link
     src="$work/source"
     stage="$work/new"
@@ -70,44 +134,26 @@ install_app() {
     if [ -n "$origin" ]; then
         echo 'Downloading Spiral…'
         fetch "${origin}source.tar.gz" "$work/source.tar.gz"
-        if command -v sha256sum >/dev/null; then
-            sum=$(sha256sum < "$work/source.tar.gz")
-        else
-            sum=$(shasum -a 256 < "$work/source.tar.gz")
-        fi
+        sum=$(shasum -a 256 < "$work/source.tar.gz")
         [ "${sum%% *}" = "$checksum" ] || fail "The source checksum changed. Run the installer again."
         tar -xzf "$work/source.tar.gz" -C "$src"
     else
         origin=$(cd "$(dirname "$0")/.." && pwd -P)
         cp -R "$origin/Makefile" "$origin/src" "$origin/assets" "$origin/site" "$src/"
     fi
-    case "$system" in
-        Darwin)
-            sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)
-            [ "${sdk%%.*}" -ge 26 ] 2>/dev/null || fail "Install Xcode 26 or its Command Line Tools." ;;
-        Linux)
-            pkg-config --exists gtk4 2>/dev/null || fail "Install pkg-config and the GTK 4 development files." ;;
-        *) fail "Spiral runs on macOS and Linux." ;;
-    esac
     echo 'Building Spiral…'
-    make -s -C "$src" all
-    if [ "$system" = Darwin ]; then
-        codesign --verify --strict "$src/Spiral.app"
-        mv "$src/Spiral.app" "$stage/"
-    else
-        mv "$src/spiral" "$stage/"
-        cp "$src/assets/spiral.svg" "$stage/"
-        sed '/^Exec=/d' "$src/assets/io.spiral.DiskUsage.desktop" > "$stage/spiral.desktop"
-        printf 'Exec="%s/.local/bin/spiral" %%f\n' "$HOME" >> "$stage/spiral.desktop"
-    fi
+    make -s -j 4 -C "$src" all
+    codesign --verify --strict "$src/Spiral.app"
+    mv "$src/Spiral.app" "$stage/"
     install -m 755 "$src/site/install.sh" "$stage/cli"
     printf '%s\n' "$origin" > "$stage/source"
     make -s -C "$src" version > "$stage/version"
     echo io.spiral.DiskUsage > "$stage/.managed"
+    (cd "$stage" && shasum -a 256 cli source version > .checksums)
+    if [ -e "$app" ] || [ -L "$app" ]; then managed "$app" || fail "The installation changed at $app"; fi
+    links check_link
     links add_link
-    if [ -d "$app" ]; then mv "$app" "$work/previous"; fi
-    mv "$stage" "$app"
-    committed=yes
+    publish
     printf 'Installed Spiral %s.\n' "$(cat "$app/version")"
     if [ "$(command -v spiral || true)" = "$HOME/.local/bin/spiral" ]; then
         echo 'Run spiral to open it.'
@@ -116,13 +162,9 @@ install_app() {
     fi
 }
 
-managed() {
-    [ ! -L "$app" ] && [ -f "$app/.managed" ] && [ "$(cat "$app/.managed")" = io.spiral.DiskUsage ]
-}
-
 main() {
     case "${HOME:-}" in /?*) ;; *) fail "Set HOME to your home directory." ;; esac
-    system=$(uname -s)
+    [ "$(uname -s)" = Darwin ] || fail "Spiral requires macOS."
     share="$HOME/.local/share"
     app="$share/spiral-app"
     if [ "${0##*/}" != spiral ]; then
@@ -130,7 +172,7 @@ main() {
         install_app
         return
     fi
-    managed || fail "Run the installer again."
+    managed "$app" || fail "Run the installer again."
     [ "$#" -le 1 ] || fail "Usage: spiral [folder | update | uninstall | --version]"
     case "${1:-}" in
         -h|--help|help) echo 'Usage: spiral [folder | update | uninstall | --version]' ;;
@@ -147,22 +189,19 @@ main() {
                     sh "$installer" ;;
             esac ;;
         uninstall)
-            lock="$share/.spiral-install.lock"
-            mkdir "$lock" 2>/dev/null || fail "An installation is running."
-            trap 'rmdir "$lock"' EXIT
+            begin_change
+            restoring=yes
+            managed "$app" || fail "The installation changed at $app"
+            mv "$app" "$work/previous"
             links remove_link
-            rm -rf "$app"
+            committed=yes
             echo 'Removed Spiral. Settings and logs were kept.' ;;
         *)
             if [ "$#" -eq 1 ]; then
                 [ -d "$1" ] || fail "No such folder: $1"
                 set -- "$(cd "$1" && pwd -P)"
             fi
-            if [ "$system" = Darwin ]; then
-                exec open -a "$app/Spiral.app" "$@"
-            else
-                exec "$app/spiral" "$@"
-            fi ;;
+            exec open -a "$app/Spiral.app" "$@" ;;
     esac
 }
 main "$@"

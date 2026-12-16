@@ -6,10 +6,28 @@
 <key>CFBundleIdentifier</key><string>io.spiral.DiskUsage</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>Spiral.icns</string>
-<key>CFBundleShortVersionString</key><string>1.2</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>2.1</string>
+<key>CFBundleVersion</key><string>8</string>
 <key>LSMinimumSystemVersion</key><string>12.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Spiral shows nearby file servers when you open Nearby and connects to the shares you choose.</string>
+<key>NSBonjourServices</key><array><string>_smb._tcp</string></array>
+<key>NSServices</key><array>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Browse in Spiral</string></dict>
+<key>NSMessage</key><string>browseSelection</string>
+<key>NSPortName</key><string>Spiral</string>
+<key>NSUserData</key><string>browse</string>
+<key>NSSendTypes</key><array><string>public.file-url</string></array>
+</dict>
+<dict>
+<key>NSMenuItem</key><dict><key>default</key><string>Analyze Disk Usage in Spiral</string></dict>
+<key>NSMessage</key><string>browseSelection</string>
+<key>NSPortName</key><string>Spiral</string>
+<key>NSUserData</key><string>scan</string>
+<key>NSSendTypes</key><array><string>public.file-url</string></array>
+</dict>
+</array>
 <key>CFBundleDocumentTypes</key><array><dict>
 <key>CFBundleTypeName</key><string>Folder</string>
 <key>CFBundleTypeRole</key><string>Viewer</string>

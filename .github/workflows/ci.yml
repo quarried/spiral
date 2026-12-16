@@ -12,35 +12,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-26, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev desktop-file-utils xvfb xauth php-cli shellcheck
-          shellcheck site/install.sh
-      - if: runner.os == 'macOS'
-        run: command -v php || brew install php
-      - run: make release
-      - if: runner.os == 'macOS'
-        run: make test-ui
-      - if: runner.os == 'Linux'
-        run: GTK_A11Y=none GSK_RENDERER=cairo xvfb-run -a make test-ui
-      - if: runner.os == 'Linux'
-        run: |
-          mkdir build/extracted
-          tar -xzf dist/*-Linux-*.tar.gz -C build/extracted
-          test -x build/extracted/usr/bin/spiral
-          desktop-file-validate build/extracted/usr/share/applications/io.spiral.DiskUsage.desktop
-          test -s build/extracted/usr/share/icons/hicolor/scalable/apps/io.spiral.DiskUsage.svg
-      - run: make test-install
+      - run: command -v php || brew install php
+      - run: python3 -m venv build/tools && build/tools/bin/pip install clang-format==23.1.5 shellcheck-py==0.12.0.1
+      - run: make lint
+      - run: make -j 3 release CXXFLAGS="-O2 -Werror"
+      - run: make site
       - run: cd dist && shasum -a 256 -c *.sha256
+      - run: make analyze

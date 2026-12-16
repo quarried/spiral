@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Spiral
-Comment=Analyze disk space
-Exec=spiral %f
-Icon=io.spiral.DiskUsage
-Terminal=false
-Categories=System;FileTools;
-MimeType=inode/directory;
