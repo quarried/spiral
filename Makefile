@@ -9,12 +9,12 @@ SOURCES = $(CORE) $(HEADERS) $(APP_SOURCES) src/main.mm
 SOURCE = dist/Spiral-$(VERSION)-source.tar.gz
 SITE = dist/Spiral-$(VERSION)-site.tar.gz
 SITE_ZIP = dist/Spiral-$(VERSION)-site.zip
-SITE_FILES = index.php install.sh source.tar.gz spiral.svg
+SITE_SOURCES = site/index.html site/style.css site/copy.js site/build.py site/pages.sh site/install.sh
 
 .DEFAULT_GOAL := all
-.PHONY: all run release source site version
+.PHONY: all run release source site pages version
 SHA256 = shasum -a 256
-TAR_OWNER = --uid 0 --gid 0
+TAR_OWNER = $(if $(findstring GNU,$(shell tar --version)),--owner=0 --group=0,--uid 0 --gid 0)
 BUNDLE = Spiral.app
 APP = $(BUNDLE)/Contents
 BIN = $(APP)/MacOS/spiral
@@ -101,20 +101,20 @@ source:
 	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SOURCE) \
 	    Makefile .clang-format .gitignore README.md LICENSE CHANGELOG.md .github/workflows/ci.yml \
 	    assets/Info.plist assets/Spiral.icns assets/spiral.svg \
-	    .github/images/disk-map.png site/index.php site/install.sh tests/install.sh $(SOURCES) $(TESTS)
+	    .github/images/disk-map.png $(SITE_SOURCES) tests/install.sh $(SOURCES) $(TESTS)
 	cd dist && $(SHA256) $(notdir $(SOURCE)) > $(notdir $(SOURCE)).sha256
 
 version:
 	@echo $(VERSION)
 
 site: source
-	@mkdir -p dist/site
-	cp site/index.php site/install.sh assets/spiral.svg dist/site/
-	cp $(SOURCE) dist/site/source.tar.gz
-	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SITE) -C dist/site $(SITE_FILES)
-	cd dist/site && python3 -m zipfile -c ../$(notdir $(SITE_ZIP)) $(SITE_FILES)
+	python3 site/build.py disk.cesa.casa assets/spiral.svg $(SITE_ZIP) $(SOURCE)
+	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SITE) -C dist/site .
 	cd dist && $(SHA256) $(notdir $(SITE_ZIP)) > $(notdir $(SITE_ZIP)).sha256
 	cd dist && $(SHA256) $(notdir $(SITE)) > $(notdir $(SITE)).sha256
+
+pages: site
+	sh site/pages.sh $(SITE_ZIP)
 
 .PHONY: test test-core test-ui test-startup test-install
 test: test-core test-ui
@@ -145,9 +145,9 @@ format:
 
 lint:
 	$(TOOLBIN)clang-format --dry-run --Werror $(SOURCES) $(TESTS)
-	$(TOOLBIN)shellcheck site/install.sh tests/install.sh
+	$(TOOLBIN)shellcheck site/install.sh site/pages.sh tests/install.sh
 	sh -n site/install.sh
-	php -l site/index.php
+	sh -n site/pages.sh
 
 ANALYZER = clang++ --analyze -Xanalyzer -analyzer-werror -o /dev/null $(FLAGS)
 analyze:

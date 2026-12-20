@@ -200,7 +200,7 @@ main() {
                 *)
                     installer=$(mktemp)
                     trap 'rm -f "$installer"' EXIT
-                    fetch "$from" "$installer"
+                    fetch "${from%/}/install.sh" "$installer"
                     [ "$(head -n 1 "$installer")" = '#!/bin/sh' ] || fail "Installer unavailable."
                     sh "$installer" ;;
             esac ;;

@@ -33,7 +33,7 @@ Startup Disk scans the writable Data volume. Spiral stays on the selected volume
 Spiral runs on macOS 12 or later. The [installer](https://disk.cesa.casa) builds it locally and requires a Mac with Xcode 26 or its Command Line Tools.
 
 ```sh
-curl -qfsSL --proto '=https' https://disk.cesa.casa | sh
+curl -qfsSL --proto '=https' https://disk.cesa.casa/install.sh | sh
 ```
 
 Open Spiral from `~/Applications`. The installer places the command in `~/.local/bin`.
@@ -49,6 +49,12 @@ sh site/install.sh
 Update an installation with `spiral update` or remove it with `spiral uninstall`. For a local checkout, pull changes before updating.
 
 Use `make run` to try the checkout without installing it. Run `make test` for the scanner and AppKit tests on temporary files. The optional `make test-startup` times the actual Startup Disk button, Rescan and Full Rescan on your Mac.
+
+## Static hosting
+
+Run `make site` and upload the contents of `dist/site/` to the static host for `disk.cesa.casa`. To use another host or a project subdirectory, set `SITE_URL` when building, e.g. `make site SITE_URL=https://quarried.github.io/spiral/`.
+
+`make pages` builds and publishes only the static files to the `gh-pages` branch of `origin`. In GitHub Pages, publish from the root of that branch. Set the custom domain before pointing its CNAME to `quarried.github.io`, then enable HTTPS.
 
 ## License
 
