@@ -111,7 +111,11 @@ NSString *publishReport(NSURL *url, const Destination &approved, StagingDirector
                         byAccessor:^(NSURL *destination) {
                             NSURL *parent = destination.URLByDeletingLastPathComponent;
                             Descriptor dir(
-                                open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+                                open(parent.fileSystemRepresentation, O_SEARCH | O_DIRECTORY | O_CLOEXEC));
+                            if (dir.fd() < 0) {
+                                issue = posixError(errno).localizedDescription;
+                                return;
+                            }
                             struct stat current{};
                             NSString *filename NS_VALID_UNTIL_END_OF_SCOPE = leaf(destination);
                             const char *name = filename.fileSystemRepresentation;
