@@ -1,0 +1,34 @@
+:root {
+  --page: #fbfbfd; --ink: #1d1d1f; --well: #f0f0f3; --well-hover: #e8e8ed; --edge: rgb(0 0 0 / .06);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --page: #000; --ink: #f5f5f7; --well: #1c1c1e; --well-hover: #232326; --edge: rgb(255 255 255 / .08); }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; min-height: 100svh; display: grid; place-items: center;
+  color: var(--ink); background: var(--page); padding: 1rem 2vw;
+}
+main { min-width: 0; width: 100%; max-width: 52rem; display: flex; flex-direction: column; align-items: center; }
+.logo svg, .logo img { display: block; width: clamp(6rem, 24vw, 7.5rem); }
+h1 { margin: .5rem 0 2rem; font-size: clamp(2.75rem, 7vw, 4rem); font-weight: 700; letter-spacing: -.035em; line-height: 1.05; }
+button {
+  display: flex; align-items: center; gap: min(3vw, 1.1rem); max-width: 100%;
+  padding: .95rem min(3vw, 1.25rem); border: 1px solid var(--edge); border-radius: 1rem;
+  background: var(--well); color: inherit; font: inherit; cursor: pointer;
+  transition: background .2s, transform .2s cubic-bezier(.2, .8, .2, 1);
+  -webkit-tap-highlight-color: transparent;
+}
+button:hover { background: var(--well-hover); }
+button:active { transform: scale(.985); }
+button:focus-visible { outline: 3px solid color-mix(in srgb, #0071e3 60%, transparent); outline-offset: 3px; }
+code { min-width: 0; font: 500 clamp(.75rem, 1.85vw, 1rem)/1.4 ui-monospace, "SF Mono", Menlo, monospace; overflow-wrap: anywhere; text-align: start; user-select: all; -webkit-user-select: all; }
+.icon { position: relative; flex: none; width: 1.25rem; height: 1.25rem; }
+.icon svg { position: absolute; inset: 0; transition: opacity .2s, transform .25s cubic-bezier(.2, .8, .2, 1); }
+.icon .done { opacity: 0; transform: scale(.6); color: #30d158; }
+.copied .icon .copy { opacity: 0; transform: scale(.6); }
+.copied .icon .done { opacity: 1; transform: none; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (prefers-reduced-motion: reduce) { button, .icon svg { transition: none; } }
