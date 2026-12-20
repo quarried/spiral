@@ -15,7 +15,8 @@ struct SpaceChanges {
     std::vector<SpaceChange> largest;
 };
 struct UsageReport {
-    std::string root;
+    std::string root, scanRoot;
+    uint64_t device = 0, rootInode = 0;
     Measure measure = Measure::Allocated;
     uint64_t before = 0, after = 0;
     bool partial = false;

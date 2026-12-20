@@ -1,5 +1,19 @@
-#import "browser/forms.hpp"
 #import "storage/analyzer_private.hpp"
+
+static NSMutableArray<NSDictionary *> *savedFilters() {
+    auto *saved = [NSMutableArray<NSDictionary *> new];
+    for (id value in [prefs() arrayForKey:@"MapFilters"]) {
+        if (![value isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *entry = value;
+        id name = entry[@"name"], query = entry[@"query"], panel = entry[@"panel"];
+        if (![name isKindOfClass:NSString.class] || ![name length] || ![query isKindOfClass:NSString.class] ||
+            ![panel isKindOfClass:NSNumber.class])
+            continue;
+        NSInteger index = [panel integerValue];
+        if (index >= 0 && index <= static_cast<NSInteger>(Panel::Types)) [saved addObject:entry];
+    }
+    return saved;
+}
 
 @implementation SPAnalyzer (Filters)
 - (NSMenu *)filterMenu {
@@ -20,8 +34,10 @@
     add(@"Build Output", @"kind:build", 1);
     add(@"Dependencies", @"kind:dependencies", 1);
     add(@"Hard Links", @"kind:link", 1);
+    add(@"Unread Folders", @"kind:unread", 0);
+    add(@"Cloud-Only Items", @"kind:cloud", 0);
     [menu addItem:NSMenuItem.separatorItem];
-    NSArray *saved = [prefs() arrayForKey:@"MapFilters"];
+    NSArray *saved = savedFilters();
     NSMenu *remove = [NSMenu new];
     for (NSDictionary *entry in saved) {
         add(entry[@"name"], entry[@"query"], [entry[@"panel"] integerValue]);
@@ -38,7 +54,7 @@
     [view itemWithTitle:@"Filters"].submenu = self.filterMenu;
 }
 - (void)applyFilter:(NSMenuItem *)sender {
-    if (!folder || self.moving) return;
+    if (!folder || self.moving || ![sender.representedObject isKindOfClass:NSString.class]) return;
     self.split.splitViewItems.firstObject.collapsed = NO;
     if (sender.tag >= 0 && sender.tag < self.panels.segmentCount) self.panels.selectedSegment = sender.tag;
     self.search.stringValue = sender.representedObject;
@@ -49,22 +65,35 @@
     if (![self enabled:@selector(saveFilter:)]) return;
     NSString *query = self.search.stringValue;
     NSNumber *panel = @(self.panels.selectedSegment);
-    promptForText(self.window, @"Save Filter", query, query, @"Save", ^(NSString *name) {
-        name = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-        if (!name.length) return;
-        NSMutableArray *saved = [[prefs() arrayForKey:@"MapFilters"] mutableCopy] ?: [NSMutableArray new];
-        for (NSDictionary *other in saved)
-            if ([name caseInsensitiveCompare:other[@"name"]] == NSOrderedSame) {
-                [self error:@"A filter with that name already exists."];
-                return;
-            }
-        [saved addObject:@{@"name" : name, @"query" : query, @"panel" : panel}];
-        [prefs() setObject:saved forKey:@"MapFilters"];
-        [self updateFilters];
-    });
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"Save Filter";
+    NSTextField *field = [NSTextField textFieldWithString:query];
+    field.frame = NSMakeRect(0, 0, 280, 24);
+    [field setAccessibilityLabel:@"Filter name"];
+    alert.accessoryView = field;
+    alert.window.initialFirstResponder = field;
+    [alert addButtonWithTitle:@"Save"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:self.window
+                  completionHandler:^(NSModalResponse result) {
+                      if (result != NSAlertFirstButtonReturn) return;
+                      NSString *name = field.stringValue;
+                      name =
+                          [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                      if (!name.length) return;
+                      NSMutableArray *saved = savedFilters();
+                      for (NSDictionary *other in saved)
+                          if ([name caseInsensitiveCompare:other[@"name"]] == NSOrderedSame) {
+                              [self error:@"A filter with that name already exists."];
+                              return;
+                          }
+                      [saved addObject:@{@"name" : name, @"query" : query, @"panel" : panel}];
+                      [prefs() setObject:saved forKey:@"MapFilters"];
+                      [self updateFilters];
+                  }];
 }
 - (void)removeFilter:(NSMenuItem *)sender {
-    NSMutableArray *saved = [[prefs() arrayForKey:@"MapFilters"] mutableCopy];
+    NSMutableArray *saved = savedFilters();
     [saved removeObject:sender.representedObject];
     [prefs() setObject:saved forKey:@"MapFilters"];
     [self updateFilters];

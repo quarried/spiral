@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+unset CDPATH
 origin=''
 checksum=''
 fail() { printf 'Spiral: %s\n' "$*" >&2; exit 1; }
@@ -20,12 +21,21 @@ check_link() {
 add_link() {
     [ ! -L "$1" ] || return 0
     mkdir -p "$(dirname "$1")"
-    ln -s "$2" "$1"
     touch "$work/added-${2##*/}"
+    ln -s "$2" "$1"
 }
 
 remove_link() {
-    if [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; then rm "$1"; fi
+    if [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; then
+        if [ "$restoring" = yes ]; then touch "$work/removed-${2##*/}"; fi
+        rm "$1"
+    fi
+}
+
+restore_link() {
+    if [ -f "$work/removed-${2##*/}" ] && [ ! -e "$1" ] && [ ! -L "$1" ]; then
+        ln -s "$2" "$1"
+    fi
 }
 
 fetch() {
@@ -54,6 +64,10 @@ managed() {
         [ "$(cat "$1/.managed")" = io.spiral.DiskUsage ]
 }
 
+checksums() {
+    shasum -a 256 cli source version .managed && find -s Spiral.app -type f -exec shasum -a 256 {} +
+}
+
 unmodified() {
     managed "$1" || return 1
     for entry in "$1"/* "$1"/.[!.]* "$1"/..?*; do
@@ -66,7 +80,8 @@ unmodified() {
         esac
     done
     codesign --verify --strict "$1/Spiral.app" 2>/dev/null || return 1
-    [ -f "$1/.checksums" ] && [ "$(cat "$1/.checksums")" = "$(cd "$1" && shasum -a 256 cli source version)" ]
+    [ -z "$(find "$1/Spiral.app" ! -type d ! -type f -print)" ] || return 1
+    [ -f "$1/.checksums" ] && (cd "$1" && checksums) > "$work/verify" && cmp -s "$1/.checksums" "$work/verify"
 }
 
 cleanup() {
@@ -74,6 +89,7 @@ cleanup() {
     if [ -e "$work/previous" ] || [ -L "$work/previous" ]; then
         if [ "$restoring" = yes ] && [ "$committed" = no ] && [ ! -e "$app" ] && [ ! -L "$app" ]; then
             mv "$work/previous" "$app" || return 1
+            links restore_link
         elif ! unmodified "$work/previous"; then
             backup=$(mktemp -d "$share/spiral-backup.XXXXXXXX") || return 1
             mv "$work/previous" "$backup/spiral-app" || return 1
@@ -149,7 +165,7 @@ install_app() {
     printf '%s\n' "$origin" > "$stage/source"
     make -s -C "$src" version > "$stage/version"
     echo io.spiral.DiskUsage > "$stage/.managed"
-    (cd "$stage" && shasum -a 256 cli source version > .checksums)
+    (cd "$stage" && checksums > .checksums)
     if [ -e "$app" ] || [ -L "$app" ]; then managed "$app" || fail "The installation changed at $app"; fi
     links check_link
     links add_link
@@ -199,7 +215,9 @@ main() {
         *)
             if [ "$#" -eq 1 ]; then
                 [ -d "$1" ] || fail "No such folder: $1"
-                set -- "$(cd "$1" && pwd -P)"
+                case "$1" in /*) folder=$1 ;; *) folder=./$1 ;; esac
+                folder=$(cd -P -- "$folder" && printf '%s.' "$PWD")
+                set -- "${folder%.}"
             fi
             exec open -a "$app/Spiral.app" "$@" ;;
     esac

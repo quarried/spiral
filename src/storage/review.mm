@@ -1,43 +1,45 @@
-#import "browser/inspection.hpp"
+#import "storage/review_table.hpp"
 #import "files/duplicates.hpp"
-#import "storage/analyzer.hpp"
+#import "storage/analyzer_private.hpp"
 
 @interface SPCopyRow : NSObject
 @property SPDuplicateGroup *group;
-@property SPNode *file;
+@property SPDuplicateFile *file;
 @end
 @implementation SPCopyRow
 @end
 
 @interface SPDuplicateReview : NSObject <NSTableViewDelegate, NSTableViewDataSource>
-@property NSPanel *panel;
+@property SPAnalyzerWindow *panel;
 @property NSTableView *table;
 @property NSTextField *summary, *status;
 @property NSProgressIndicator *spinner;
 @property NSButton *selectExtras, *trash, *close;
 @property NSArray<SPCopyRow *> *rows;
-@property NSMapTable<SPDuplicateGroup *, SPNode *> *keepers;
-@property NSMutableSet<SPNode *> *marked;
+@property NSMapTable<SPDuplicateGroup *, SPDuplicateFile *> *keepers;
+@property NSMutableSet<SPDuplicateFile *> *marked;
 @property NSProgress *task;
+- (void)begin:(SPAnalyzer *)analyzer
+    directory:(const Directory *)directory
+        queue:(dispatch_queue_t)queue
+     finished:(void (^)(BOOL commit))finished;
+- (void)commit:(SPAnalyzer *)analyzer;
 @end
 
 @implementation SPDuplicateReview
-- (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
-    if (row < 0 || row >= [self numberOfRowsInTableView:table]) return nil;
-    return fileWriter(self.rows[row].file);
-}
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)table {
     return self.rows.count;
 }
 - (BOOL)tableView:(NSTableView *)table isGroupRow:(NSInteger)row {
-    return self.rows[row].file == nil;
+    return row >= 0 && row < NSInteger(self.rows.count) && self.rows[row].file == nil;
 }
 - (CGFloat)tableView:(NSTableView *)table heightOfRow:(NSInteger)row {
-    return self.rows[row].file ? 45 : 26;
+    return [self tableView:table isGroupRow:row] ? 26 : 45;
 }
 - (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)column row:(NSInteger)index {
+    if (index < 0 || index >= NSInteger(self.rows.count)) return nil;
     SPCopyRow *row = self.rows[index];
-    SPNode *file = row.file;
+    SPDuplicateFile *file = row.file;
     if (!file) {
         NSString *text = [NSString stringWithFormat:@"%@ copies  ·  %@ each", number(row.group.copies.count),
                                                     sizeText(row.group.bytesPerCopy)];
@@ -74,7 +76,7 @@
 
 - (void)update {
     uint64_t bytes = 0;
-    for (SPNode *file in self.marked) bytes += file.size.unsignedLongLongValue;
+    for (SPDuplicateFile *file in self.marked) bytes += file.bytes;
     self.trash.enabled = self.marked.count != 0;
     self.selectExtras.title = self.marked.count ? @"Clear Selection" : @"Select Extra Copies";
     self.status.stringValue =
@@ -85,7 +87,9 @@
         @"Sizes reflect file contents. Space reclaimed depends on shared storage and when Trash is emptied.";
 }
 - (void)mark:(NSButton *)sender {
+    if (sender.tag < 0 || sender.tag >= NSInteger(self.rows.count)) return;
     SPCopyRow *row = self.rows[sender.tag];
+    if (!row.file) return;
     if (sender.state == NSControlStateValueOn && [self.keepers objectForKey:row.group] != row.file)
         [self.marked addObject:row.file];
     else
@@ -93,7 +97,9 @@
     [self update];
 }
 - (void)keep:(NSButton *)sender {
+    if (sender.tag < 0 || sender.tag >= NSInteger(self.rows.count)) return;
     SPCopyRow *row = self.rows[sender.tag];
+    if (!row.file) return;
     [self.keepers setObject:row.file forKey:row.group];
     [self.marked removeObject:row.file];
     [self.table reloadData];
@@ -111,6 +117,7 @@
 }
 - (void)closeReview:(id)sender {
     [self.task cancel];
+    if (self.panel.attachedSheet) [self.panel endSheet:self.panel.attachedSheet returnCode:NSModalResponseCancel];
     [self.panel.sheetParent endSheet:self.panel returnCode:NSModalResponseCancel];
 }
 - (void)confirm:(id)sender {
@@ -121,37 +128,33 @@
                             : [NSString stringWithFormat:@"Move %@ copies to Trash?", number(self.marked.count)];
     alert.informativeText = @"Each file will be checked again against the copy marked Keep. Tags, dates and other "
                             @"metadata can differ.";
-    [alert addButtonWithTitle:@"Move to Trash"].hasDestructiveAction = YES;
     [alert addButtonWithTitle:@"Cancel"];
+    [alert addButtonWithTitle:@"Move to Trash"].hasDestructiveAction = YES;
     [alert beginSheetModalForWindow:self.panel
                   completionHandler:^(NSModalResponse result) {
-                      if (result == NSAlertFirstButtonReturn)
+                      if (result == NSAlertSecondButtonReturn)
                           [self.panel.sheetParent endSheet:self.panel returnCode:NSModalResponseOK];
                   }];
 }
-- (void)commit:(NSWindow *)parent {
-    NSMutableArray<SPChange *> *changes = [NSMutableArray new];
+- (void)commit:(SPAnalyzer *)analyzer {
+    NSMutableArray *files = [NSMutableArray new], *keepers = [NSMutableArray new];
     for (SPCopyRow *row in self.rows) {
         if (!row.file || ![self.marked containsObject:row.file]) continue;
-        SPChange *change = [row.group trash:row.file keeping:[self.keepers objectForKey:row.group]];
-        if (change) [changes addObject:change];
+        [files addObject:row.file];
+        [keepers addObject:[self.keepers objectForKey:row.group]];
     }
-    if (!changes.count) return;
-    SPApplication *app = spiralApp();
-    if (parent == app.analyzer.window) {
-        SPWorkspace *browser = app.current ?: [app open:parent.representedURL tab:NO state:nil];
-        [browser.window makeKeyAndOrderFront:nil];
-    }
-    [app submit:changes title:@"Move Duplicates to Trash"];
+    [analyzer trashDuplicates:files keeping:keepers];
 }
 
 - (void)showResults:(SPDuplicateScan *)scan {
     [self.spinner stopAnimation:nil];
     self.close.title = @"Done";
     NSString *unread = scan.skipped ? [NSString stringWithFormat:@"  ·  %@ unread", number(scan.skipped)] : @"";
-    if (scan.error || !scan.groups.count) {
-        self.summary.stringValue = scan.error.localizedDescription ?: @"No matching files found.";
-        self.status.stringValue = [NSString stringWithFormat:@"%@ items checked%@", number(scan.visited), unread];
+    if (!scan.groups.count) {
+        self.summary.stringValue = scan.blockedReason ?: @"No matching files found.";
+        self.status.stringValue =
+            scan.blockedReason ? @""
+                               : [NSString stringWithFormat:@"%@ items checked%@", number(scan.visited), unread];
         return;
     }
     NSMutableArray *rows = [NSMutableArray new];
@@ -162,7 +165,7 @@
         SPCopyRow *heading = [SPCopyRow new];
         heading.group = group;
         [rows addObject:heading];
-        for (SPNode *copy in group.copies) {
+        for (SPDuplicateFile *copy in group.copies) {
             SPCopyRow *row = [SPCopyRow new];
             row.file = copy;
             row.group = group;
@@ -178,8 +181,14 @@
     [self update];
 }
 
-- (void)begin:(NSURL *)folder hidden:(BOOL)hidden parent:(NSWindow *)parent {
-    self.panel = [[SPInspectionPanel alloc]
+- (void)begin:(SPAnalyzer *)analyzer
+    directory:(const Directory *)directory
+        queue:(dispatch_queue_t)queue
+     finished:(void (^)(BOOL commit))finished {
+    NSWindow *parent = analyzer.window;
+    auto snapshot = analyzer->snapshot;
+    NSURL *folder = directoryURL(native(pathOf(*snapshot, *directory)));
+    self.panel = [[SPAnalyzerWindow alloc]
         initWithContentRect:NSMakeRect(0, 0, 656, 464)
                   styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskFullSizeContentView |
                             NSWindowStyleMaskResizable
@@ -197,12 +206,21 @@
     self.spinner.controlSize = NSControlSizeSmall;
     self.spinner.displayedWhenStopped = NO;
     [self.spinner startAnimation:nil];
-    self.summary = label(@"Reading folders…", 12, YES);
+    self.summary = label(@"Checking sizes…", 12, YES);
     self.status = label(@"Comparing…", 12, YES);
-    SPInspectionTable *table = [SPInspectionTable new];
+    SPReviewTable *table = [SPReviewTable new];
     __weak SPDuplicateReview *source = self;
-    table.fileAt = ^SPNode *(NSInteger row, NSString *) {
-        return source.rows[row].file;
+    table.pathAt = ^NSString *(NSInteger row) {
+        NSArray<SPCopyRow *> *rows = source.rows;
+        return row >= 0 && row < NSInteger(rows.count) ? rows[row].file.url.path : nil;
+    };
+    table.verificationAt = ^SPReviewVerification(NSInteger row) {
+        NSArray<SPCopyRow *> *rows = source.rows;
+        SPDuplicateFile *item = row >= 0 && row < NSInteger(rows.count) ? rows[row].file : nil;
+        if (!item) return nil;
+        return ^NSURL *(Item &) {
+            return item.unchanged ? item.url : nil;
+        };
     };
     self.table = table;
     self.table.style = NSTableViewStyleInset;
@@ -228,18 +246,26 @@
         YES, 10, 18);
     body.edgeInsets = NSEdgeInsetsMake(20, 18, 16, 18);
     pin(body, self.panel.contentView);
-    NSProgress *task = self.task = [NSProgress discreteProgressWithTotalUnitCount:1];
+    NSProgress *task = self.task;
+    __weak SPDuplicateReview *weak = self;
+    task.cancellationHandler = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weak closeReview:nil];
+        });
+    };
     [parent beginSheet:self.panel
         completionHandler:^(NSModalResponse result) {
+            BOOL commit = result == NSModalResponseOK && !task.cancelled;
+            task.cancellationHandler = nil;
             [task cancel];
+            [table closePreview];
             self.panel = nil;
-            if (result == NSModalResponseOK) [self commit:parent];
+            finished(commit);
         }];
-    __weak SPDuplicateReview *weak = self;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_async(queue, ^{
         SPDuplicateScan *scan = [SPDuplicateScan new];
-        [scan scan:folder
-            hidden:hidden
+        [scan scan:*snapshot
+            folder:*directory
             cancelled:^BOOL {
                 return task.cancelled;
             }
@@ -258,9 +284,22 @@
 }
 @end
 
-@implementation SPApplication (StorageReview)
-- (void)reviewDuplicates:(NSURL *)folder hidden:(BOOL)hidden parent:(NSWindow *)parent {
-    if (!folder.isFileURL || parent.attachedSheet) return;
-    [[SPDuplicateReview new] begin:folder hidden:hidden parent:parent];
+@implementation SPAnalyzer (Review)
+- (void)reviewDuplicates:(const Directory *)directory {
+    if (_duplicateReview || !snapshot || !directory || ![self enabled:@selector(duplicates:)]) return;
+    SPDuplicateReview *review = [SPDuplicateReview new];
+    NSProgress *task = _duplicateReview = [NSProgress discreteProgressWithTotalUnitCount:1];
+    review.task = task;
+    [self.window.toolbar validateVisibleItems];
+    [review begin:self
+        directory:directory
+            queue:_scans
+         finished:^(BOOL commit) {
+             if (self->_duplicateReview != task) return;
+             self->_duplicateReview = nil;
+             if (commit && !self.detached) [review commit:self];
+             [self.window.toolbar validateVisibleItems];
+             [self refreshIfNeeded];
+         }];
 }
 @end

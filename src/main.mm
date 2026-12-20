@@ -1,13 +1,13 @@
-#import "app/application.hpp"
+#import "storage/analyzer.hpp"
 
 int main() {
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
-        SPApplication *delegate = [SPApplication new];
+        SPAnalyzer *delegate = [SPAnalyzer new];
         app.delegate = delegate;
         [app run];
-        (void)delegate.windows;
+        (void)delegate.window;
     }
     return 0;
 }

@@ -1,9 +1,19 @@
-#import "browser/artwork.hpp"
-#import "browser/utility.hpp"
-#import "storage/analyzer.hpp"
+#import "storage/review_table.hpp"
+#import "storage/analyzer_private.hpp"
 #include "usage.hpp"
 
 namespace {
+NSView *centeredCell(NSView *content) {
+    NSTableCellView *cell = [NSTableCellView new];
+    [cell addSubview:content];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [content.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor],
+        [content.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor]
+    ]];
+    return cell;
+}
 NSString *delta(uint64_t before, uint64_t after) {
     if (before == after) return @"Unchanged";
     return after > before ? [@"+" stringByAppendingString:sizeText(after - before)]
@@ -16,11 +26,11 @@ NSString *changeTitle(const SpaceChange &item) {
 }
 }
 
-@interface SPUsageView : SPUtilityController <NSTableViewDelegate, NSTableViewDataSource> {
+@interface SPUsageView : NSWindowController <NSTableViewDelegate, NSTableViewDataSource, NSWindowDelegate> {
     std::shared_ptr<UsageReport> _report;
 }
 @property(weak) SPAnalyzer *analyzer;
-@property SPUtilityList *list;
+@property SPReviewTable *list;
 @property NSSegmentedControl *mode;
 @property NSButton *reveal;
 @property NSTextField *summary, *message;
@@ -28,21 +38,34 @@ NSString *changeTitle(const SpaceChange &item) {
 
 @implementation SPUsageView
 - (instancetype)initWithAnalyzer:(SPAnalyzer *)analyzer report:(std::shared_ptr<UsageReport>)report {
-    if (!(self = [super initWithTitle:@"Disk Usage Changes"
-                                 size:NSMakeSize(702, 468)
-                              minimum:NSMakeSize(536, 240)]))
-        return nil;
+    SPAnalyzerWindow *panel =
+        [[SPAnalyzerWindow alloc] initWithContentRect:NSMakeRect(0, 0, 702, 468)
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                      NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+    if (!(self = [super initWithWindow:panel])) return nil;
+    panel.title = @"Disk Usage Changes";
+    panel.contentMinSize = NSMakeSize(536, 240);
+    panel.tabbingMode = NSWindowTabbingModeDisallowed;
+    panel.releasedWhenClosed = NO;
+    panel.delegate = self;
+    [panel center];
+    [panel setFrameAutosaveName:@"Disk Usage Changes"];
     self.analyzer = analyzer;
     _report = report;
-    SPFileIcon *icon = [SPFileIcon new];
-    icon.inspect = YES;
-    [icon showFolder:directoryURL(native(report->root)) size:32];
+    NSImageView *icon = [NSImageView imageViewWithImage:symbol(@"chart.bar")];
+    icon.contentTintColor = NSColor.controlAccentColor;
+    icon.imageScaling = NSImageScaleProportionallyUpOrDown;
     [icon.widthAnchor constraintEqualToConstant:32].active = YES;
     [icon.heightAnchor constraintEqualToConstant:32].active = YES;
     NSTextField *location = label(native(report->root).stringByAbbreviatingWithTildeInPath, 13);
     location.toolTip = native(report->root);
-    NSString *totals = [NSString stringWithFormat:@"%@ → %@   ·   %@", sizeText(report->before),
-                                                  sizeText(report->after), delta(report->before, report->after)];
+    NSString *totals =
+        report->partial
+            ? [NSString stringWithFormat:@"%@ → %@ measured", sizeText(report->before), sizeText(report->after)]
+            : [NSString stringWithFormat:@"%@ → %@   ·   %@", sizeText(report->before), sizeText(report->after),
+                                         delta(report->before, report->after)];
     self.mode = [NSSegmentedControl segmentedControlWithLabels:@[ @"Files", @"Folders" ]
                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
                                                         target:self
@@ -54,7 +77,9 @@ NSString *changeTitle(const SpaceChange &item) {
                forSegment:1];
     NSStackView *header =
         stack(@[ icon, stack(@[ location, label(totals, 12, YES) ], YES, 2), [NSView new], self.mode ], NO, 10);
-    self.list = [SPUtilityList new];
+    self.list = [SPReviewTable new];
+    // Resolve against a stable tree. Starting a new scan invalidates the request.
+    self.list.verificationQueue = analyzer.scanQueue;
     self.list.rowHeight = 38;
     [self.list setAccessibilityLabel:report->measure == Measure::Logical ? @"Largest changes by logical size"
                                                                          : @"Largest changes by allocated space"];
@@ -65,17 +90,24 @@ NSString *changeTitle(const SpaceChange &item) {
     self.list.dataSource = self;
     self.list.delegate = self;
     __weak SPUsageView *weak = self;
-    self.list.openRows = ^{
+    self.list.allowsMultipleSelection = YES;
+    self.list.showInMap = ^{
         [weak showInMap:nil];
     };
-    self.list.selectionMenu = ^{
-        return [weak menu];
+    self.list.pathAt = ^NSString *(NSInteger row) {
+        SPUsageView *view = weak;
+        return view && size_t(row) < [view changes].largest.size() ? native([view changes].largest[row].path)
+                                                                   : nil;
     };
-    self.list.copyRows = ^{
-        [weak copyPaths:nil];
+    self.list.canResolveRow = ^BOOL(NSInteger row) {
+        SPUsageView *view = weak;
+        return view && [view matchesScan] && size_t(row) < [view changes].largest.size() &&
+               [view changes].largest[row].inode;
     };
-    self.list.previewRows = ^{
-        [weak preview:nil];
+    self.list.verificationAt = ^SPReviewVerification(NSInteger row) {
+        SPUsageView *view = weak;
+        if (!view || ![view matchesScan] || size_t(row) >= [view changes].largest.size()) return nil;
+        return [view verificationFor:[view changes].largest[row]];
     };
     NSView *middle = [NSView new];
     pin(scroller(self.list), middle);
@@ -92,8 +124,7 @@ NSString *changeTitle(const SpaceChange &item) {
     NSStackView *buttons = stack(@[ self.summary, [NSView new], self.reveal ], NO, 10);
     NSMutableArray *parts = [NSMutableArray arrayWithObject:header];
     if (report->partial) {
-        NSTextField *warning =
-            label(@"Some paths couldn’t be read. Changes may reflect differences in access.", 12);
+        NSTextField *warning = label(@"Some paths couldn’t be read. Only verified changes are listed.", 12);
         warning.textColor = NSColor.systemOrangeColor;
         [parts addObject:warning];
     }
@@ -136,19 +167,20 @@ NSString *changeTitle(const SpaceChange &item) {
     return [self changes].largest.size();
 }
 - (NSView *)tableView:(NSTableView *)table viewForTableColumn:(NSTableColumn *)col row:(NSInteger)row {
-    const auto &item = [self changes].largest[row];
+    const auto &rows = [self changes].largest;
+    if (size_t(row) >= rows.size()) return nil;
+    const auto &item = rows[row];
     if ([col.identifier isEqual:@"name"]) {
         NSString *path = native(item.path);
-        SPNode *node = [SPNode new];
-        node.name = path.lastPathComponent;
-        node.folder = self.mode.selectedSegment == 1;
-        NSImage *image = item.kind == ChangeKind::Removed ? symbol(@"minus.circle") : typeIcon(node, 22);
+        NSImage *image = item.kind == ChangeKind::Removed
+                             ? symbol(@"minus.circle")
+                             : symbol(self.mode.selectedSegment ? @"folder.fill" : @"doc.fill");
         NSImageView *icon = [NSImageView imageViewWithImage:image];
         [icon.widthAnchor constraintEqualToConstant:22].active = YES;
         [icon.heightAnchor constraintEqualToConstant:22].active = YES;
         NSString *directory = path.stringByDeletingLastPathComponent.stringByAbbreviatingWithTildeInPath;
-        NSView *name =
-            stack(@[ icon, stack(@[ label(node.name, 13), label(directory, 11, YES) ], YES, 1) ], NO, 7);
+        NSView *name = stack(
+            @[ icon, stack(@[ label(path.lastPathComponent, 13), label(directory, 11, YES) ], YES, 1) ], NO, 7);
         name.toolTip = path;
         return centeredCell(name);
     }
@@ -164,72 +196,55 @@ NSString *changeTitle(const SpaceChange &item) {
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)notification {
     const auto *item = self.selectedChange;
-    self.reveal.enabled = item && item->inode;
+    self.reveal.enabled = item && item->inode && [self matchesScan];
 }
-- (SPNode *)currentFile:(const SpaceChange &)change {
+- (BOOL)matchesScan {
     SPAnalyzer *analyzer = self.analyzer;
-    if (!analyzer || !analyzer->snapshot || !change.inode) return nil;
-    Item item = locate(*analyzer->snapshot, change.path, change.inode);
-    return item.entry ? [analyzer fileForOwner:item.owner entry:item.entry] : nil;
+    const auto *scan = analyzer ? analyzer->snapshot.get() : nullptr;
+    return scan && !analyzer.detached && !analyzer.moving && scan->path == _report->scanRoot &&
+           scan->device == _report->device && scan->root.inode == _report->rootInode;
 }
-- (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
-    return fileWriter([self currentFile:[self changes].largest[row]]);
-}
-- (void)copyPaths:(id)sender {
-    NSMutableArray *paths = [NSMutableArray new];
-    [self.list.selectedRowIndexes enumerateIndexesUsingBlock:^(NSUInteger i, BOOL *) {
-        [paths addObject:native([self changes].largest[i].path)];
-    }];
-    copyText([paths componentsJoinedByString:@"\n"]);
+- (SPReviewVerification)verificationFor:(const SpaceChange &)change {
+    SPAnalyzer *analyzer = self.analyzer;
+    if (![self matchesScan] || !change.inode) return nil;
+    auto held = analyzer->snapshot;
+    auto path = change.path;
+    auto inode = change.inode;
+    return ^NSURL *(Item &item) {
+        item = locate(*held, path, inode);
+        if (!item.entry || !ViewState(*held, *item.owner, item).matchesSelection()) return nil;
+        return [NSURL fileURLWithPath:native(path) isDirectory:!!item.entry->folder];
+    };
 }
 - (void)showInMap:(id)sender {
-    SPAnalyzer *analyzer = self.analyzer;
-    const auto *entry = self.selectedChange;
-    if (!entry || !entry->inode) return;
-    if (![self currentFile:*entry]) {
-        [self showError:[NSError
-                            errorWithDomain:@"Spiral"
-                                       code:1
-                                   userInfo:@{
-                                       NSLocalizedDescriptionKey :
-                                           @"This item is no longer in the current scan. Rescan and compare again."
-                                   }]];
-        return;
-    }
-    Item item = locate(*analyzer->snapshot, entry->path, entry->inode);
-    [analyzer.window makeKeyAndOrderFront:nil];
-    [analyzer navigate:item.owner];
-    [analyzer selectOwner:item.owner entry:item.entry];
-    if (item.entry->bytes) [analyzer.map zoomToSelection];
+    if (!self.selectedChange || !self.selectedChange->inode) return;
+    __weak SPUsageView *weak = self;
+    [self.list resolveSelection:^(NSURL *url, Item item) {
+        SPUsageView *view = weak;
+        SPAnalyzer *analyzer = view.analyzer;
+        if (!view || !analyzer) return;
+        if (!url || !item.entry || ![view matchesScan] || analyzer.window.attachedSheet) {
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = analyzer.window.attachedSheet
+                                    ? @"Finish the current action first."
+                                    : @"This item is no longer in the current scan. Rescan and compare again.";
+            [alert beginSheetModalForWindow:view.window completionHandler:nil];
+            return;
+        }
+        [analyzer.window makeKeyAndOrderFront:nil];
+        [analyzer navigate:item.owner];
+        [analyzer selectOwner:item.owner entry:item.entry];
+        if (item.entry->bytes) [analyzer.map zoomToSelection];
+    }];
 }
-- (void)preview:(id)sender {
-    const auto *entry = self.selectedChange;
-    SPNode *file = entry ? [self currentFile:*entry] : nil;
-    if (file) [(SPInspectionPanel *)self.window previewFiles:@[ file ]];
-}
-- (NSMenu *)menu {
-    if (!self.list.numberOfSelectedRows) return nil;
-    const auto *entry = self.selectedChange;
-    SPNode *file = entry ? [self currentFile:*entry] : nil;
-    if (!file) {
-        NSMenu *menu = [NSMenu new];
-        addAction(menu, @"path", self.list.numberOfSelectedRows > 1 ? @"Copy Paths" : @"Copy Path", @"doc.on.doc",
-                  @selector(copyPaths:), self);
-        return menu;
-    }
-    SPFileContext *context = [SPFileContext items:@[ file ]
-                                        directory:file.url.URLByDeletingLastPathComponent
-                                             pane:spiralApp().current.active];
-    context.previewWindow = self.window;
-    NSMenu *menu = context.menu;
-    NSMenuItem *item =
-        addAction(menu, @"showInMap", @"Show in Map", @"square.grid.3x3", @selector(showInMap:), self);
-    [menu removeItem:item];
-    [menu insertItem:item atIndex:0];
-    return menu;
+- (void)windowWillClose:(NSNotification *)note {
+    [self.list closePreview];
+    if (self.analyzer.comparison == self) self.analyzer.comparison = nil;
 }
 @end
 
 void showSpaceChanges(SPAnalyzer *analyzer, std::shared_ptr<UsageReport> report) {
-    [[[SPUsageView alloc] initWithAnalyzer:analyzer report:std::move(report)] present];
+    [analyzer.comparison close];
+    analyzer.comparison = [[SPUsageView alloc] initWithAnalyzer:analyzer report:std::move(report)];
+    [analyzer.comparison showWindow:nil];
 }

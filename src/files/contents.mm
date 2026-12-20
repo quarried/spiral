@@ -39,71 +39,55 @@ ssize_t forkSize(int fd) {
     return size < 0 && (errno == ENOATTR || errno == ENOTSUP) ? 0 : size;
 }
 
-bool equalForks(int left, int right, uint8_t *buffer, SPCancelled cancelled) {
-    ssize_t size = forkSize(left);
-    if (size < 0 || size > UINT32_MAX || size != forkSize(right)) return false;
-    for (ssize_t offset = 0; offset < size;) {
-        if (cancelled && cancelled()) return false;
-        ssize_t count = std::min<ssize_t>(chunk, size - offset);
-        auto readFork = [&](int fd, uint8_t *out) {
-            return fgetxattr(fd, XATTR_RESOURCEFORK_NAME, out, count, uint32_t(offset), 0);
-        };
-        if (readFork(left, buffer) != count || readFork(right, buffer + chunk) != count ||
-            memcmp(buffer, buffer + chunk, count))
-            return false;
-        offset += count;
-    }
-    return true;
-}
 }
 
-BOOL equalContents(NSURL *left, NSURL *right, SPCancelled cancelled, NSError **error, BOOL syncTarget) {
+BOOL equalContents(NSURL *left, NSURL *right, SPCancelled cancelled, NSURL **unread) {
+    auto failed = [&](NSURL *url) {
+        if (unread) *unread = url;
+        return NO;
+    };
     ReadHandle one(left);
-    if (one.fd < 0) {
-        if (error) *error = posixError(errno);
-        return NO;
-    }
+    if (one.fd < 0) return failed(left);
     ReadHandle two(right);
-    if (two.fd < 0) {
-        if (error) *error = posixError(errno);
-        return NO;
-    }
+    if (two.fd < 0) return failed(right);
     struct stat a{}, b{};
-    if (fstat(one.fd, &a) || fstat(two.fd, &b)) {
-        if (error) *error = posixError(errno);
-        return NO;
-    }
-    if (!S_ISREG(a.st_mode) || !S_ISREG(b.st_mode) || a.st_size != b.st_size) return NO;
+    auto regular = [](int fd, struct stat &st) {
+        return !fstat(fd, &st) && S_ISREG(st.st_mode) && !(st.st_flags & SF_DATALESS) && st.st_size >= 0;
+    };
+    if (!regular(one.fd, a)) return failed(left);
+    if (!regular(two.fd, b)) return failed(right);
+    if (a.st_size != b.st_size) return NO;
+    // Duplicate review excludes resource forks. Check the opened files as well.
+    if (forkSize(one.fd) != 0) return failed(left);
+    if (forkSize(two.fd) != 0) return failed(right);
     // Keep the comparison buffer per worker so a folder of small files doesn't
     // allocate and clear half a megabyte for each item.
     thread_local std::vector<uint8_t> bytes(chunk * 2);
+    BOOL equal = YES;
     for (off_t offset = 0; offset < a.st_size;) {
-        if (cancelled && cancelled()) {
-            if (error) *error = posixError(ECANCELED);
-            return NO;
-        }
+        if (cancelled && cancelled()) return NO;
         size_t count = std::min<off_t>(chunk, a.st_size - offset);
-        if (!readChunk(one.fd, bytes.data(), count, error) ||
-            !readChunk(two.fd, bytes.data() + chunk, count, error) ||
-            memcmp(bytes.data(), bytes.data() + chunk, count))
-            return NO;
+        if (!readChunk(one.fd, bytes.data(), count, nullptr)) return failed(left);
+        if (!readChunk(two.fd, bytes.data() + chunk, count, nullptr)) return failed(right);
+        if (memcmp(bytes.data(), bytes.data() + chunk, count)) {
+            equal = NO;
+            break;
+        }
         offset += count;
     }
-    if (!equalForks(one.fd, two.fd, bytes.data(), cancelled)) return NO;
-    if (syncTarget && fsync(two.fd)) {
-        if (error) *error = posixError(errno);
-        return NO;
-    }
     struct stat endA{}, endB{};
-    return !lstat(left.fileSystemRepresentation, &endA) && !lstat(right.fileSystemRepresentation, &endB) &&
-           sameVersion(a, endA) && sameVersion(b, endB);
+    if (lstat(left.fileSystemRepresentation, &endA) || !sameVersion(a, endA)) return failed(left);
+    if (lstat(right.fileSystemRepresentation, &endB) || !sameVersion(b, endB)) return failed(right);
+    return equal;
 }
 
-BOOL hasResourceFork(NSURL *url) {
+BOOL hasResourceFork(NSURL *url, BOOL *unread) {
     ssize_t size = getxattr(url.fileSystemRepresentation, XATTR_RESOURCEFORK_NAME, nullptr, 0, 0, XATTR_NOFOLLOW);
+    BOOL unknown = size < 0 && errno != ENOATTR && errno != ENOTSUP;
+    if (unread) *unread = unknown;
     if (size >= 0) return size > 0;
     // An unreadable fork must never make a file eligible for automatic matching.
-    return errno != ENOATTR && errno != ENOTSUP;
+    return unknown;
 }
 
 NSString *sha256(NSURL *url, SPCancelled cancelled, NSError **error) {
@@ -119,7 +103,7 @@ NSString *sha256(NSURL *url, SPCancelled cancelled, NSError **error) {
     }
     CC_SHA256_CTX context;
     CC_SHA256_Init(&context);
-    std::vector<uint8_t> buffer(std::min<off_t>(chunk, before.st_size));
+    thread_local std::vector<uint8_t> buffer(chunk);
     for (off_t remaining = before.st_size; remaining > 0;) {
         if (cancelled && cancelled()) {
             if (error) *error = posixError(ECANCELED);

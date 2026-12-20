@@ -1,5 +1,4 @@
 #import "storage/analyzer_private.hpp"
-#import "browser/drag.hpp"
 
 @implementation SPAnalyzer (Rows)
 - (void)reloadRows {
@@ -33,33 +32,38 @@
             caption = [NSString
                 stringWithFormat:@"%@ types · %@ files", number(listing.size()), number(listing.count())];
         else if (listing.size() < listing.count())
-            caption =
-                [NSString stringWithFormat:@"Largest %@ of %@", number(listing.size()), number(listing.count())];
+            caption = [NSString stringWithFormat:listing.ranked() ? @"Best %@ of %@" : @"Largest %@ of %@",
+                                                 number(listing.size()), number(listing.count())];
         else {
             caption = [NSString
                 stringWithFormat:@"%@ %@", number(listing.size()), listing.size() == 1 ? @"item" : @"items"];
-            if (snapshot->capacity)
-                caption = [caption stringByAppendingFormat:@" · %@ free", sizeText(snapshot->available)];
+            if (!listing.filtered() && snapshot->volume.capacity)
+                caption = [caption stringByAppendingFormat:@" · %@ free", sizeText(snapshot->volume.available)];
         }
     }
+    if (listing.filtered() && listing.size())
+        caption = [caption stringByAppendingFormat:@" · %@", sizeText(listing.bytes())];
     self.listSummary.stringValue = caption;
     self.listSummary.toolTip =
-        folder && snapshot->capacity
+        folder && snapshot->volume.capacity
             ? [NSString
                   stringWithFormat:@"%@ on disk · %@ logical\n%@ available on a %@ volume at the last scan.\nHard "
                                    @"links count once. Shared blocks may reduce space recovered.",
                                    sizeText(snapshot->sizeOf(*folder, Measure::Allocated)),
                                    sizeText(snapshot->sizeOf(*folder, Measure::Logical)),
-                                   sizeText(snapshot->available), sizeText(snapshot->capacity)]
+                                   sizeText(snapshot->volume.available), sizeText(snapshot->volume.capacity)]
             : nil;
 }
 - (void)rebuildList {
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rebuildList) object:nil];
     [self.resultsTimer invalidate];
     self.resultsTimer = nil;
+    const bool clearedType = highlight != nullptr;
     highlight = nullptr;
-    listing.begin(folder, static_cast<Panel>(self.panels.selectedSegment), self.search.stringValue.UTF8String);
+    listing.begin(folder, static_cast<Panel>(self.panels.selectedSegment), self.search.stringValue.UTF8String,
+                  snapshot ? snapshot->path : "");
     [self.map setNeedsDisplay:YES];
+    if (clearedType) NSAccessibilityPostNotification(self.map, NSAccessibilityValueChangedNotification);
     [self reloadRows];
     if (listing.busy()) {
         self.resultsTimer = [NSTimer scheduledTimerWithTimeInterval:.025
@@ -69,10 +73,13 @@
                                                                   [timer invalidate];
                                                                   self.resultsTimer = nil;
                                                                   [self reloadRows];
+                                                                  [self.map setNeedsDisplay:YES];
                                                               }];
     }
 }
 - (void)controlTextDidChange:(NSNotification *)note {
+    [self.resultsTimer invalidate];
+    self.resultsTimer = nil;
     [self selectOwner:nullptr entry:nullptr];
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rebuildList) object:nil];
     [self performSelector:@selector(rebuildList) withObject:nil afterDelay:.055];
@@ -135,8 +142,10 @@
     } else {
         auto [d, e] = listing.at(row);
         cell.textField.stringValue = native(d->name(*e));
-        cell.imageView.image =
-            symbol(e->folder ? (e->folder->unread ? @"folder.badge.questionmark" : @"folder.fill") : @"doc.fill");
+        cell.imageView.image = symbol(d->isOffline(*e)    ? @"icloud"
+                                      : !e->folder        ? @"doc.fill"
+                                      : e->folder->unread ? @"folder.badge.questionmark"
+                                                          : @"folder.fill");
         cell.ink = e->folder && mode == Overlay::Kind ? NSColor.controlAccentColor
                                                       : rgb(colorOf(*d, *e, mode, colorTime, folder));
         cell.toolTip = [self tip:d entry:e];
@@ -149,14 +158,10 @@
         cell.ink = [cell.ink blendedColorWithFraction:.28 ofColor:NSColor.whiteColor] ?: cell.ink;
     }
     cell.imageView.contentTintColor = cell.ink;
-    cell.amount.stringValue = sizeText(bytes);
+    auto *entry = listing.at(row).entry;
+    cell.amount.stringValue = entry && entry->folder && entry->folder->unread && !bytes ? @"—" : sizeText(bytes);
     [cell setNeedsDisplay:YES];
     return cell;
-}
-- (id<NSPasteboardWriting>)tableView:(NSTableView *)table pasteboardWriterForRow:(NSInteger)row {
-    if (row < 0 || size_t(row) >= listing.size() || listing.type(row)) return nil;
-    auto [directory, entry] = listing.at(row);
-    return fileWriter([self fileForOwner:directory entry:entry]);
 }
 - (void)tableViewSelectionDidChange:(NSNotification *)n {
     if (self.syncing) return;
@@ -166,6 +171,19 @@
         [self updatePreview];
         owner = nullptr;
         highlight = type;
+        listing.highlight(*type);
+        [self.resultsTimer invalidate];
+        self.resultsTimer = [NSTimer scheduledTimerWithTimeInterval:.025
+                                                            repeats:YES
+                                                              block:^(NSTimer *timer) {
+                                                                  if (self->listing.finishMap())
+                                                                      [self.map setNeedsDisplay:YES];
+                                                                  else if (self->listing.indexingType())
+                                                                      return;
+                                                                  [timer invalidate];
+                                                                  self.resultsTimer = nil;
+                                                              }];
+        NSAccessibilityPostNotification(self.map, NSAccessibilityValueChangedNotification);
         [self describe:nullptr entry:nullptr];
         [self.map setNeedsDisplay:YES];
         [self.window.toolbar validateVisibleItems];

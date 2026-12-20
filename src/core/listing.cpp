@@ -1,4 +1,5 @@
 #include "listing.hpp"
+#include "match.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -12,15 +13,21 @@ char lower(char c) {
     return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
 }
 
+bool nonASCII(std::string_view value) {
+    return std::any_of(value.begin(), value.end(), [](unsigned char c) { return c >= 128; });
+}
+
 bool contains(std::string_view name, std::string_view filter) {
+    if (filter.empty()) return true;
+    if (nonASCII(name)) return foldName(name).find(filter) != std::string::npos;
     return std::search(name.begin(), name.end(), filter.begin(), filter.end(),
-                       [](char a, char b) { return lower(a) == b; }) != name.end() ||
-           filter.empty();
+                       [](char a, char b) { return lower(a) == b; }) != name.end();
 }
 
 bool sameExtension(std::string_view name, std::string_view suffix) {
     auto dot = name.rfind('.');
     auto value = dot == name.npos || !dot ? std::string_view{} : name.substr(dot + 1);
+    if (nonASCII(value)) return foldName(value, false) == suffix;
     return value.size() == suffix.size() &&
            std::equal(value.begin(), value.end(), suffix.begin(), [](char a, char b) { return lower(a) == b; });
 }
@@ -48,17 +55,21 @@ struct Term {
     std::string value;
     uint64_t number = 0;
     bool exclude = false;
-    explicit Term(std::string token, uint64_t now) {
+    explicit Term(std::string token, uint64_t now, bool literal) {
+        if (literal) {
+            value = foldName(token);
+            return;
+        }
         exclude = token.size() > 1 && token.front() == '-';
         if (exclude) token.erase(0, 1);
         if ((token.front() == '>' || token.front() == '<') &&
-            sizeThreshold(std::string_view(token).substr(1), number)) {
+            sizeThreshold(foldName(std::string_view(token).substr(1)), number)) {
             op = token.front() == '>' ? Larger : Smaller;
             return;
         }
         auto split = token.find(':');
         if (split != token.npos) {
-            auto key = token.substr(0, split);
+            auto key = foldName(token.substr(0, split));
             value = token.substr(split + 1);
             if (key == "ext")
                 op = Extension;
@@ -77,8 +88,9 @@ struct Term {
             }
         }
         if (op == Name) value = std::move(token);
+        value = foldName(value, op != Extension);
     }
-    bool matches(const Directory &dir, const Entry &e) const {
+    bool matches(const Directory &dir, const Entry &e, std::string_view root) const {
         switch (op) {
         case Name:
             return contains(dir.name(e), value);
@@ -95,13 +107,17 @@ struct Term {
         case Used:
             return e.accessed && e.accessed >= number;
         case Path:
-            if (contains(dir.name(e), value)) return true;
             if (value.find('/') != value.npos) {
                 std::string path = dir.name(e);
                 for (auto *d = &dir; d->parent; d = d->parent)
                     path.insert(0, "/").insert(0, d->parent->names.data() + d->nameOffset);
+                if (!root.empty()) {
+                    if (root.back() != '/') path.insert(0, "/");
+                    path.insert(0, root);
+                }
                 return contains(path, value);
             }
+            if (contains(dir.name(e), value) || contains(root, value)) return true;
             for (auto *d = &dir; d->parent; d = d->parent)
                 if (contains(d->parent->names.data() + d->nameOffset, value)) return true;
             return false;
@@ -109,10 +125,12 @@ struct Term {
             if (value == "file") return e.regular;
             if (value == "folder") return bool(e.folder);
             if (value == "link") return e.linked;
+            if (value == "unread") return e.folder && (e.folder->unread || e.folder->missed);
+            if (value == "cloud") return dir.isOffline(e);
             if (value == "hidden") return *dir.name(e) == '.';
             if (value == "empty")
-                return e.folder ? !e.folder->unread && e.folder->items.empty()
-                                : !e.bytes && !e.otherBytes && !e.linked;
+                return e.folder ? !e.folder->skipped && e.folder->items.empty()
+                                : !e.bytes && !e.otherBytes && !e.linked && !dir.isOffline(e);
             auto group = e.folder ? e.folder->cleanup : dir.cleanup;
             return (value == "cache" && group == CleanupGroup::Cache) ||
                    (value == "logs" && group == CleanupGroup::Logs) ||
@@ -127,22 +145,32 @@ struct Term {
 // including on the cutoff time for relative dates.
 struct MapFilter {
     std::vector<Term> terms;
+    std::vector<std::string> words;
+    std::string root;
     bool hasSuffix = false;
-    explicit MapFilter(std::string_view query) {
+    MapFilter(std::string_view query, std::string root) : root(std::move(root)) {
         auto now = std::time(nullptr);
-        bool quoted = false;
+        bool quoted = false, literal = false;
         std::string token;
         auto finish = [&] {
-            if (token.empty()) return;
-            auto &term = terms.emplace_back(std::move(token), now);
-            if (term.op == Term::Extension && !term.exclude) hasSuffix = true;
-            token.clear();
+            if (!token.empty()) {
+                Term term(std::move(token), now, literal);
+                if (term.op == Term::Extension && !term.exclude) hasSuffix = true;
+                if (term.op == Term::Name && !term.exclude && !literal)
+                    words.push_back(std::move(term.value));
+                else
+                    terms.push_back(std::move(term));
+                token.clear();
+            }
+            literal = false;
         };
         for (size_t i = 0; i < query.size(); ++i) {
             char c = query[i];
-            if (c == '"')
+            if (c == '"') {
+                if (token.empty()) literal = true;
                 quoted = !quoted;
-            else if (quoted && c == '\\' && i + 1 < query.size() && (query[i + 1] == '"' || query[i + 1] == '\\'))
+            } else if (quoted && c == '\\' && i + 1 < query.size() &&
+                       (query[i + 1] == '"' || query[i + 1] == '\\'))
                 token += query[++i];
             else if (!quoted && std::isspace(static_cast<unsigned char>(c)))
                 finish();
@@ -151,16 +179,19 @@ struct MapFilter {
         }
         finish();
     }
-    bool matches(const Directory &d, const Entry &e) const {
-        for (auto &term : terms)
-            if (term.matches(d, e) == term.exclude) return false;
-        return true;
+    bool empty() const { return terms.empty() && words.empty(); }
+    int64_t score(const Directory &d, const Entry &e) const {
+        for (const auto &term : terms)
+            if (term.matches(d, e, root) == term.exclude) return 0;
+        return words.empty() ? 1 : nameScore(words, d.name(e));
     }
 };
 
 namespace {
 std::string extensionTerm(const std::string &suffix) {
-    if (suffix.find_first_of(" \t\r\n\"\\") == suffix.npos) return "ext:" + suffix;
+    bool quoted = std::any_of(suffix.begin(), suffix.end(),
+                              [](unsigned char c) { return std::isspace(c) || c == '"' || c == '\\'; });
+    if (!quoted) return "ext:" + suffix;
     std::string result = "ext:\"";
     for (char c : suffix) {
         if (c == '"' || c == '\\') result += '\\';
@@ -179,16 +210,38 @@ bool bigger(Item a, Item b) {
 std::string extension(std::string_view name) {
     const auto dot = name.rfind('.');
     if (dot == name.npos || !dot) return {};
-    std::string result(name.substr(dot + 1));
-    std::transform(result.begin(), result.end(), result.begin(), lower);
-    return result;
+    return foldName(name.substr(dot + 1), false);
 }
 
+bool Listing::ranked() const {
+    return panel == Panel::Folder && filter && !filter->words.empty();
+}
 bool Listing::matches(const Directory &owner, const Entry &entry) const {
-    return !filter || filter->matches(owner, entry);
+    return !filter || filter->score(owner, entry);
 }
 bool Listing::matches(const FileType &type, const Directory &owner, const Entry &entry) const {
     return !entry.folder && sameExtension(owner.name(entry), type.suffix) && matches(owner, entry);
+}
+bool Listing::matchesTile(const Tile &tile, const FileType *type) const {
+    if (!type && !filtered()) return true;
+    const bool indexed = type ? mapSuffix == type->suffix && !mapWaiting : !waiting && rows.error.empty();
+    if (indexed) {
+        if (!type && !rows.covered.empty())
+            for (auto *d = tile.owner; d && d != dir; d = d->parent)
+                if (rows.covered.count(d)) return true;
+        auto &hits = type ? typeHits : rows.hits;
+        auto found = hits.find(tile.owner);
+        if (found == hits.end()) return false;
+        auto &ranges = found->second;
+        auto first = tile.entry ? size_t(tile.entry - tile.owner->items.data()) : tile.first;
+        auto after = first + (tile.entry ? 1 : tile.count);
+        auto range =
+            std::partition_point(ranges.begin(), ranges.end(), [&](const auto &r) { return r.second <= first; });
+        return range != ranges.end() && range->first < after;
+    }
+    return tile.entry &&
+           (type ? matches(*type, *tile.owner, *tile.entry)
+                 : (!tile.entry->folder || panel == Panel::Folder) && matches(*tile.owner, *tile.entry));
 }
 std::string Listing::drill(const FileType &type) const {
     if (filter && filter->hasSuffix) return query;
@@ -210,22 +263,31 @@ void Listing::clear() {
     dir = nullptr;
     filter.reset();
     query.clear();
-    direct = waiting = false;
+    direct = waiting = mapWaiting = false;
+    typeHits.clear();
+    mapSuffix.reset();
     completed.reset();
     rows = {};
 }
 
-void Listing::begin(const Directory *folder, Panel mode, std::string search) {
+void Listing::begin(const Directory *folder, Panel mode, std::string search, std::string root) {
     panel = mode;
     if (!folder) return clear();
     dir = folder;
     rows = {};
+    typeHits.clear();
+    mapSuffix.reset();
+    mapWaiting = false;
     query = std::move(search);
     std::transform(query.begin(), query.end(), query.begin(), lower);
-    filter = std::make_shared<MapFilter>(query);
+    filter = std::make_shared<MapFilter>(query, std::move(root));
+    if (filter->empty()) query.clear();
     direct = panel == Panel::Folder && query.empty();
     waiting = !direct;
-    if (direct) rows.total = dir->items.size();
+    if (direct) {
+        rows.total = dir->items.size();
+        rows.bytes = dir->bytes;
+    }
     if (!worker.joinable()) {
         if (direct) return;
         try {
@@ -241,9 +303,20 @@ void Listing::begin(const Directory *folder, Panel mode, std::string search) {
         auto id = ++generation;
         completed.reset();
         request.reset();
-        if (waiting) request = Request{dir, mode, filter, id};
+        if (waiting) request = Request{dir, mode, filter, {}, id};
     }
     if (waiting) changed.notify_one();
+}
+
+void Listing::highlight(const FileType &type) {
+    if (!dir || !worker.joinable() || waiting || mapSuffix == type.suffix) return;
+    std::lock_guard lock(mutex);
+    mapSuffix = type.suffix;
+    typeHits.clear();
+    mapWaiting = true;
+    completed.reset();
+    request = Request{dir, panel, filter, type.suffix, ++generation};
+    changed.notify_one();
 }
 
 void Listing::run() {
@@ -269,20 +342,47 @@ void Listing::run() {
 void Listing::collect(const Request &job, Results &pending) {
     auto canceled = [&] { return generation.load(std::memory_order_relaxed) != job.id; };
     std::unordered_map<std::string, size_t> groups;
-    std::vector<const Directory *> stack{job.folder};
+    // A search can match both a folder and the files beneath it. Include
+    // each byte in the summary just once, even beyond the visible row limit.
+    struct Frame {
+        const Directory *dir;
+        size_t index = 0;
+        bool counted = false, covered = false, matched = false;
+    };
+    std::vector<Frame> stack{{job.folder}};
+    const bool indexMap = job.suffix || !job.filter->empty();
+    auto mark = [&](Frame &f, size_t i) {
+        f.matched = true;
+        if (f.covered || !indexMap) return;
+        auto &ranges = pending.hits[f.dir];
+        if (!ranges.empty() && ranges.back().second == i)
+            ++ranges.back().second;
+        else if (ranges.empty() || ranges.back().second <= i)
+            ranges.emplace_back(i, i + 1);
+    };
+    auto better = [](const Match &a, const Match &b) {
+        return a.score != b.score ? a.score > b.score : bigger(a.item, b.item);
+    };
     auto &matches = pending.items;
     const auto now = std::time(nullptr);
     while (!stack.empty() && !canceled()) {
-        const auto *d = stack.back();
-        stack.pop_back();
-        for (const auto &e : d->items) {
-            if (canceled()) return;
-            if (e.folder) {
-                stack.push_back(e.folder.get());
-                if (job.panel != Panel::Folder) continue;
-            }
-            if (!job.filter->matches(*d, e)) continue;
+        auto &frame = stack.back();
+        auto *d = frame.dir;
+        if (frame.index == d->items.size()) {
+            bool hit = frame.matched;
+            stack.pop_back();
+            if (hit && !stack.empty()) mark(stack.back(), stack.back().index - 1);
+            continue;
+        }
+        auto i = frame.index++;
+        const auto &e = d->items[i];
+        bool eligible = !e.folder || job.panel == Panel::Folder;
+        if (eligible && job.suffix) eligible = !e.folder && sameExtension(d->name(e), *job.suffix);
+        auto rank = eligible ? job.filter->score(*d, e) : 0;
+        if (rank) mark(frame, i);
+        if (rank && !job.suffix) {
             ++pending.total;
+            if (!frame.counted) pending.bytes += e.bytes;
             if (job.panel == Panel::Types) {
                 auto suffix = extension(d->name(e));
                 const auto [it, inserted] = groups.try_emplace(suffix, pending.types.size());
@@ -297,19 +397,25 @@ void Listing::collect(const Request &job, Results &pending) {
                 group.bytes += e.bytes;
                 ++group.count;
             } else {
-                const Item item{d, &e};
-                if (matches.size() == resultLimit) {
-                    if (!bigger(item, matches.front())) continue;
-                    std::pop_heap(matches.begin(), matches.end(), bigger);
-                    matches.pop_back();
+                const Match item{{d, &e}, job.panel == Panel::Folder ? rank : 1};
+                if (matches.size() < resultLimit || better(item, matches.front())) {
+                    if (matches.size() == resultLimit) {
+                        std::pop_heap(matches.begin(), matches.end(), better);
+                        matches.pop_back();
+                    }
+                    matches.push_back(item);
+                    std::push_heap(matches.begin(), matches.end(), better);
                 }
-                matches.push_back(item);
-                std::push_heap(matches.begin(), matches.end(), bigger);
             }
+        }
+        if (e.folder) {
+            bool covered = frame.covered || rank;
+            if (covered && !frame.covered) pending.covered.insert(e.folder.get());
+            stack.push_back({e.folder.get(), 0, frame.counted || rank, covered});
         }
     }
     if (canceled()) return;
-    std::sort_heap(matches.begin(), matches.end(), bigger);
+    std::sort_heap(matches.begin(), matches.end(), better);
     std::sort(pending.types.begin(), pending.types.end(), [](const FileType &a, const FileType &b) {
         return a.bytes != b.bytes ? a.bytes > b.bytes : a.suffix < b.suffix;
     });
@@ -325,13 +431,24 @@ bool Listing::finish() {
     return true;
 }
 
+bool Listing::finishMap() {
+    if (!mapWaiting) return false;
+    std::lock_guard lock(mutex);
+    if (!completed) return false;
+    if (!completed->error.empty()) mapSuffix.reset();
+    typeHits = std::move(completed->hits);
+    completed.reset();
+    mapWaiting = false;
+    return true;
+}
+
 size_t Listing::size() const {
     if (direct) return dir->items.size();
     return panel == Panel::Types ? rows.types.size() : rows.items.size();
 }
 Item Listing::at(size_t i) const {
     if (direct && i < size()) return {dir, &dir->items[i]};
-    return i < rows.items.size() ? rows.items[i] : Item{};
+    return i < rows.items.size() ? rows.items[i].item : Item{};
 }
 const FileType *Listing::type(size_t i) const {
     return i < rows.types.size() ? &rows.types[i] : nullptr;
@@ -340,7 +457,7 @@ size_t Listing::indexOf(const Entry *entry, const Directory *owner) const {
     if (!entry) return size();
     if (direct && dir == owner) return entry - dir->items.data();
     for (size_t i = 0; i < rows.items.size(); ++i)
-        if (rows.items[i].entry == entry) return i;
+        if (rows.items[i].item.entry == entry) return i;
     return size();
 }
 }

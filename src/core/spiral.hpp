@@ -31,15 +31,29 @@ struct Directory {
     Directory *parent = nullptr;
     size_t nameOffset = 0;
     uint64_t inode = 0, bytes = 0, otherBytes = 0, descendants = 0;
-    uint32_t newest = 0, lastModified = 0;
+    uint64_t skipped = 0, cloudOnly = 0;
+    uint32_t newest = 0, lastModified = 0, missed = 0;
     std::vector<char> names;
     std::vector<Entry> items;
-    // Store counts only in folders with hard links. Most scans need no
-    // additional allocation and keep the full modification time per file.
-    using Links = std::unordered_map<uint64_t, uint32_t>;
-    std::unique_ptr<Links> links;
-    uint32_t linkCount(const Entry &entry) const { return entry.linked ? links->at(entry.inode) : 0; }
-    bool hasLinks = false, unread = false;
+    // Hard links and cloud placeholders need extra metadata. Keep it out of
+    // the per-entry footprint for the millions of ordinary files.
+    struct Metadata {
+        uint32_t links;
+        bool offline;
+    };
+    using Extras = std::unordered_map<uint64_t, Metadata>;
+    std::unique_ptr<Extras> extras;
+    uint32_t linkCount(const Entry &entry) const { return entry.linked ? extras->at(entry.inode).links : 0; }
+    bool isOffline(const Entry &entry) const {
+        if (entry.folder) return entry.folder->offline;
+        if (!extras) return false;
+        auto it = extras->find(entry.inode);
+        return it != extras->end() && it->second.offline;
+    }
+    bool fullyLocal(const Entry &entry) const {
+        return entry.folder ? !entry.folder->skipped && !entry.folder->cloudOnly : !isOffline(entry);
+    }
+    bool hasLinks = false, unread = false, offline = false;
     CleanupGroup cleanup = CleanupGroup::None;
     uint8_t band = 0;
     const char *name(const Entry &e) const { return names.data() + e.nameOffset; }
@@ -49,15 +63,41 @@ CleanupGroup rootGroup(std::string_view path);
 struct Progress {
     std::atomic<bool> cancel{false};
     std::atomic<uint64_t> entries{0}, skipped{0};
+    enum class Stage { Preparing, Volume, Folders, Changes, Mapping };
+    std::atomic<Stage> stage{Stage::Preparing};
+    std::atomic<uint64_t> completed{0}, total{0};
+
+    bool requestCancel() {
+        auto expected = Commit::Pending;
+        if (!commit.compare_exchange_strong(expected, Commit::Canceled) && expected == Commit::Writing)
+            return false;
+        cancel = true;
+        return true;
+    }
+    bool beginCommit() {
+        auto expected = Commit::Pending;
+        return !cancel && commit.compare_exchange_strong(expected, Commit::Writing);
+    }
+    bool committed() const { return commit == Commit::Writing; }
+
+  private:
+    enum class Commit { Pending, Canceled, Writing };
+    std::atomic<Commit> commit{Commit::Pending};
 };
 class Journal;
+struct VolumeSpace {
+    uint64_t capacity = 0, available = 0;
+};
+VolumeSpace volumeSpace(const char *path);
+int openScanDirectory(const std::string &path);
 struct Scan {
     std::shared_ptr<Journal> journal;
     bool needsFullScan = false;
     uint64_t skipped = 0;
     std::string strategy;
     std::string path, error;
-    uint64_t device = 0, available = 0, capacity = 0;
+    uint64_t device = 0;
+    VolumeSpace volume;
     Measure measure = Measure::Allocated;
     template <class T> uint64_t sizeOf(const T &item, Measure requested) const {
         return requested == measure ? item.bytes : item.otherBytes;
@@ -74,7 +114,9 @@ std::string logPath();
 void logEvent(bool enabled, const std::string &event, const std::string &detail);
 std::string pathOf(const Scan &s, const Directory &dir, const Entry *item = nullptr);
 bool stillMatches(const Scan &s, const Directory &dir, const Entry &item);
-bool unchangedForCleanup(const Scan &s, const Directory &dir, const Entry &item);
+bool unchangedForCleanup(const Scan &s, const Directory &dir, const Entry &item, Progress *progress = nullptr);
+bool unchangedInTrash(const Scan &scan, const Directory &dir, const Entry &item, const char *path,
+                      Progress *progress);
 inline bool containsLinks(const Entry &e) {
     return e.linked || (e.folder && e.folder->hasLinks);
 }

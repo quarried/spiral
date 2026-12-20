@@ -21,12 +21,12 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
     double pct = 100.0 * bytes / total;
     return pct < .1 ? @"<0.1%" : [NSString stringWithFormat:@"%.1f%%", pct];
 }
-@interface SPAnalyzerWindow : NSWindow <QLPreviewPanelDataSource>
+@interface SPAnalyzerWindow : NSWindow <QLPreviewPanelDataSource, QLPreviewPanelDelegate>
 @property NSURL *previewURL;
 @end
 
-@class SPAnalyzer, SPApplication, SPNode;
-@interface SPMapView : NSView <NSDraggingSource>
+@class SPAnalyzer;
+@interface SPMapView : NSView
 @property(weak) SPAnalyzer *app;
 @property(readonly) CGFloat zoom;
 - (void)zoomBy:(CGFloat)factor at:(NSPoint)point;
@@ -43,7 +43,7 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
 @property(weak) SPAnalyzer *app;
 @end
 
-@interface SPAnalyzer : NSObject <NSWindowDelegate> {
+@interface SPAnalyzer : NSObject <NSApplicationDelegate, NSWindowDelegate> {
   @public
     std::shared_ptr<Scan> snapshot;
     const Directory *folder, *owner;
@@ -54,18 +54,20 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
     int64_t colorTime;
 }
 - (void)prepareWindow;
-@property(weak) SPApplication *browser;
-@property(copy) void (^findDuplicates)(NSURL *url);
-@property(copy) void (^browseItem)(NSURL *folder, SPNode *selection);
+- (void)scanSelection:(NSPasteboard *)pasteboard userData:(NSString *)action error:(NSString **)error;
+@property NSWindow *preferences;
+@property NSWindowController *comparison;
 @property NSMenu *diskMenu;
 @property SPAnalyzerWindow *window;
 @property SPMapView *map;
 @property SPStorageTable *table;
 @property NSSplitViewController *split;
-@property NSButton *choose;
-@property NSStackView *shortcuts;
+@property NSButton *startup;
+@property NSProgressIndicator *usage;
+@property NSTextField *freeSpace, *scanCount, *scanDetail;
+@property NSView *welcome, *busy;
 @property NSTextField *empty;
-@property NSProgressIndicator *spinner;
+@property NSProgressIndicator *scanProgress, *spinner;
 @property NSURL *rootURL;
 @property NSMenu *overlays;
 @property NSTimer *timer;
@@ -76,9 +78,9 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
 @property NSView *status;
 @property NSStackView *zoomControls;
 @property NSButton *zoomLevel;
-@property NSButton *cancel;
+@property NSButton *cancel, *stopVerification;
 @property BOOL moving, syncing, refreshPending, detached;
-- (void)refreshFolders:(NSSet<NSString *> *)folders;
+
 - (void)refreshIfNeeded;
 - (void)measure:(NSMenuItem *)sender;
 - (void)showFolder;
@@ -104,6 +106,10 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
 - (void)panelChanged:(id)sender;
 @end
 
+@interface SPAnalyzer (Review)
+- (void)reviewDuplicates:(const Directory *)directory;
+@end
+
 @interface SPAnalyzer (Cleanup)
 - (BOOL)canTrashSelection;
 - (void)trash:(id)sender;
@@ -111,7 +117,12 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
 @end
 
 @interface SPAnalyzer (Settings)
-- (NSArray *)settingsRows;
+- (void)settings:(id)sender;
+- (void)applyAppearance;
+@end
+
+@interface SPAnalyzer (Details)
+- (void)getInfo:(id)sender;
 @end
 
 @interface SPAnalyzer (Actions)
@@ -127,11 +138,10 @@ inline NSString *share(uint64_t bytes, uint64_t total) {
 - (void)enter:(id)sender;
 - (void)up:(id)sender;
 - (void)reveal:(id)sender;
-- (void)getInfo:(id)sender;
+
 - (void)copyPath:(id)sender;
 - (NSMenu *)contextMenu;
-- (SPNode *)fileForOwner:(const Directory *)directory entry:(const Entry *)entry;
-- (void)resolveSelection:(void (^)(SPNode *))action;
+- (void)resolveSelection:(void (^)(NSURL *))action;
 - (void)copySelection:(id)sender;
 - (NSString *)tip:(const Directory *)d entry:(const Entry *)e;
 @end

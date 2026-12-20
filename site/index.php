@@ -51,7 +51,7 @@ $command = $curl . ' ' . ($base === '/' ? rtrim($url, '/') : $url) . ' | sh';
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="description" content="Browse files and analyze disk space with Spiral.">
+<meta name="description" content="See what’s using space on your Mac with Spiral’s disk usage map.">
 <link rel="icon" href="spiral.svg" type="image/svg+xml">
 <title>Spiral</title>
 <style nonce="<?= $nonce ?>">

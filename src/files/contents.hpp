@@ -1,6 +1,8 @@
 #pragma once
-#import "files/catalog.hpp"
+#import "files/paths.hpp"
 
-BOOL equalContents(NSURL *left, NSURL *right, SPCancelled cancelled, NSError **error, BOOL syncTarget = NO);
+using SPCancelled = BOOL (^)(void);
+
+BOOL equalContents(NSURL *left, NSURL *right, SPCancelled cancelled, NSURL **unread);
 NSString *sha256(NSURL *url, SPCancelled cancelled, NSError **error);
-BOOL hasResourceFork(NSURL *url);
+BOOL hasResourceFork(NSURL *url, BOOL *unread = nullptr);

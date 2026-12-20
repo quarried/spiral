@@ -1,6 +1,4 @@
 #import "storage/analyzer.hpp"
-#import "browser/drag.hpp"
-#import "browser/file_views.hpp"
 #import "storage/map_tip.hpp"
 
 #import "storage/map_render.hpp"
@@ -12,6 +10,10 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     if (tile.header) r.h = std::min(19., r.h);
     return NSIntersectionRect(NSMakeRect(r.x, r.y, r.w, r.h), bounds);
 }
+static NSString *singleLine(NSString *text) {
+    return [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+        componentsJoinedByString:@" "];
+}
 
 @implementation SPMapView {
     std::vector<Tile> _tiles;
@@ -21,7 +23,7 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     const Tile *_hover;
     SPMapTip *_tip;
     CGFloat _wheelSpeed;
-    BOOL _valid, _canDragFile;
+    BOOL _valid;
     SPMapRenderer *_renderer;
     MapViewport _viewport;
     NSPoint _pressed, _lastDrag;
@@ -34,7 +36,8 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     return YES;
 }
 - (BOOL)isOpaque {
-    return YES;
+    SPAnalyzer *app = self.app;
+    return app && app->folder;
 }
 - (instancetype)initWithFrame:(NSRect)r {
     if ((self = [super initWithFrame:r])) {
@@ -68,7 +71,7 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     [self clearHover];
 }
 - (void)windowResigned:(NSNotification *)note {
-    _acceptMomentum = _enteringPan = _waitingForClick = _dragging = _canDragFile = NO;
+    _acceptMomentum = _enteringPan = _waitingForClick = _dragging = NO;
     [self clearHover];
 }
 - (void)applyControls {
@@ -86,7 +89,7 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
 }
 - (void)invalidateMap {
     [self clearHover];
-    _valid = _canDragFile = NO;
+    _valid = NO;
     _tiles.clear();
     [self setNeedsDisplay:YES];
 }
@@ -115,7 +118,7 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     }
 }
 - (void)fitMap {
-    _acceptMomentum = _enteringPan = _waitingForClick = _dragging = _canDragFile = NO;
+    _acceptMomentum = _enteringPan = _waitingForClick = _dragging = NO;
     if (_viewport.fitted()) return;
     _viewport.fit();
     [self viewportChanged];
@@ -271,10 +274,12 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     if (item.folder)
         detail = [NSString stringWithFormat:@"%@ %@", number(item.folder->descendants),
                                             item.folder->descendants == 1 ? @"item" : @"items"];
+    else if (t->owner->isOffline(item))
+        detail = [detail stringByAppendingString:@" · Cloud only"];
     else if (item.linked)
         detail = [detail stringByAppendingString:@" · Shared hard link"];
-    NSString *name = [native(t->owner->name(item)) stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    return [NSString stringWithFormat:@"%@\n%@\n%@", name, summary, detail];
+    return [NSString
+        stringWithFormat:@"%@\n%@\n%@", singleLine(native(t->owner->name(item))), summary, singleLine(detail)];
 }
 - (void)copy:(id)sender {
     [self.app copySelection:sender];
@@ -285,6 +290,12 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
 - (id)accessibilityValue {
     SPAnalyzer *app = self.app;
     if (!app || !app->folder) return nil;
+    if (const auto *type = app->highlight) {
+        NSString *suffix =
+            type->suffix.empty() ? @"No extension" : [@"." stringByAppendingString:native(type->suffix)];
+        return [NSString stringWithFormat:@"%@, %@ files, %@, %.0f percent zoom", suffix, number(type->count),
+                                          sizeText(type->bytes), self.zoom * 100];
+    }
     if (app->selection && app->owner) {
         const Entry &item = *app->selection;
         return [NSString stringWithFormat:@"%@, %@, %@ of this folder, %.0f percent zoom",
@@ -295,8 +306,10 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
         stringWithFormat:@"%@, %@, %.0f percent zoom", app.window.title, app.window.subtitle, self.zoom * 100];
 }
 - (BOOL)accessibilityPerformPress {
-    if (!self.canNavigate || !self.app->selection) return NO;
-    [self.app activateRow:self];
+    SPAnalyzer *app = self.app;
+    if (!app || !app->folder || app.moving || self.window.attachedSheet) return NO;
+    if (!app->highlight && (!self.canNavigate || !app->selection)) return NO;
+    [app activateRow:self];
     return YES;
 }
 - (BOOL)accessibilityPerformShowMenu {
@@ -322,15 +335,25 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
     SPAnalyzer *app = self.app;
     BOOL horizontal = key == 123 || key == 124;
     double sign = key == 123 || key == 126 ? -1 : 1;
+    bool filtered = app->highlight || app->listing.filtered();
     const Tile *best = nullptr;
     double bestDistance = INFINITY;
     for (const auto &tile : _tiles) {
-        if (!tile.entry || tile.entry == app->selection) continue;
+        if (tile.entry) {
+            if (tile.entry == app->selection ||
+                (tile.entry->folder && filtered && app->listing.panel != Panel::Folder))
+                continue;
+            if (app->highlight ? !app->listing.matches(*app->highlight, *tile.owner, *tile.entry)
+                               : filtered && !app->listing.matches(*tile.owner, *tile.entry))
+                continue;
+        } else if (!filtered || !app->listing.matchesTile(tile, app->highlight))
+            continue;
         NSRect area = focusArea(tile, bounds);
         if (NSIsEmptyRect(area)) continue;
-        if (app->listing.filtered() && !app->listing.matches(*tile.owner, *tile.entry)) continue;
+        if (best && best->entry && !tile.entry) continue;
+        bool preferEntry = best && !best->entry && tile.entry;
         if (NSIsEmptyRect(origin)) {
-            if (!best || tile.bytes() > best->bytes()) best = &tile;
+            if (!best || preferEntry || tile.bytes() > best->bytes()) best = &tile;
             continue;
         }
         double x = NSMidX(area) - NSMidX(origin), y = NSMidY(area) - NSMidY(origin);
@@ -339,17 +362,25 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
         double across = std::abs(horizontal ? y : x);
         double gap = std::max(0., across - (horizontal ? NSHeight(area) : NSWidth(area)) / 2);
         double distance = along + across * .25 + gap * 3;
-        if (distance < bestDistance) {
+        if (preferEntry || distance < bestDistance) {
             bestDistance = distance;
             best = &tile;
         }
     }
-    if (best) [app selectOwner:best->owner entry:best->entry];
+    if (!best) return;
+    if (best->entry)
+        [app selectOwner:best->owner entry:best->entry];
+    else {
+        NSRect area = focusArea(*best, bounds);
+        [self focusTileAt:NSMakePoint(NSMidX(area), NSMidY(area))];
+    }
 }
 - (void)keyDown:(NSEvent *)ev {
     [self clearHover];
     if (contextKey(ev))
         [self presentSelectionMenu];
+    else if (ev.keyCode == 53 && [self.app enabled:@selector(stop:)])
+        [self.app stop:self];
     else if (ev.keyCode == 53 && !_viewport.fitted())
         [self fitMap];
     else if (ev.keyCode >= 123 && ev.keyCode <= 126 &&
@@ -381,53 +412,37 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
 - (void)mouseDown:(NSEvent *)ev {
     [self clearHover];
     [self.window makeFirstResponder:self];
-    _acceptMomentum = _enteringPan = _waitingForClick = _dragging = _canDragFile = NO;
+    _acceptMomentum = _enteringPan = _waitingForClick = _dragging = NO;
     if (![self canNavigate]) return;
     _pressed = _lastDrag = [self convertPoint:ev.locationInWindow fromView:nil];
     if (!_viewport.fitted() && !(ev.modifierFlags & NSEventModifierFlagCommand)) {
-        if (ev.clickCount == 2)
-            [self focusTileAt:_pressed];
-        else
-            _waitingForClick = YES;
+        _waitingForClick = YES;
         return;
     }
     [self clickAt:_pressed open:ev.clickCount == 2];
-    _canDragFile = ev.clickCount == 1 && self.app->selection;
-}
-- (NSDragOperation)draggingSession:(NSDraggingSession *)session
-    sourceOperationMaskForDraggingContext:(NSDraggingContext)context {
-    return context == NSDraggingContextWithinApplication ? NSDragOperationMove | NSDragOperationCopy
-                                                         : NSDragOperationCopy;
 }
 - (void)mouseDragged:(NSEvent *)event {
-    if ((!_waitingForClick && !_canDragFile) || ![self canNavigate]) return;
+    if (!_waitingForClick || ![self canNavigate]) return;
     NSPoint point = [self convertPoint:event.locationInWindow fromView:nil];
     if (!_dragging && hypot(point.x - _pressed.x, point.y - _pressed.y) < 3) return;
-    if (_canDragFile) {
-        _canDragFile = NO;
-        const Tile *tile = [self tileAt:_pressed];
-        if (!tile || !tile->entry || tile->entry != self.app->selection) return;
-        SPNode *item = [self.app fileForOwner:tile->owner entry:tile->entry];
-        if (!item) return;
-        NSDraggingItem *drag = [[NSDraggingItem alloc] initWithPasteboardWriter:fileWriter(item)];
-        [drag setDraggingFrame:NSMakeRect(point.x - 16, point.y - 16, 32, 32) contents:typeIcon(item, 32)];
-        [self beginDraggingSessionWithItems:@[ drag ] event:event source:self];
-        return;
-    }
     _dragging = YES;
     [NSCursor.closedHandCursor set];
     [self panBy:NSMakePoint(point.x - _lastDrag.x, point.y - _lastDrag.y)];
     _lastDrag = point;
 }
 - (void)mouseUp:(NSEvent *)event {
-    _canDragFile = NO;
     if (!_waitingForClick) return;
     _waitingForClick = NO;
     if (_dragging) {
         _dragging = NO;
         [self.window invalidateCursorRectsForView:self];
-    } else if ([self canNavigate])
-        [self clickAt:_pressed open:NO];
+    } else if ([self canNavigate]) {
+        const Tile *tile = [self tileAt:_pressed];
+        if (event.clickCount == 2 && tile && !tile->entry)
+            [self focusTileAt:_pressed];
+        else
+            [self clickAt:_pressed open:event.clickCount == 2];
+    }
 }
 - (void)clickAt:(NSPoint)point open:(BOOL)open {
     auto *t = [self tileAt:point];
@@ -437,7 +452,9 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
             auto first = t->first;
             [self.app navigate:t->owner];
             self.app.split.splitViewItems.firstObject.collapsed = NO;
-            [self.app.table scrollRowToVisible:first];
+            if (self.app->listing.panel == Panel::Folder && !self.app->listing.filtered() &&
+                first < self.app->listing.size())
+                [self.app.table scrollRowToVisible:first];
         }
         return;
     }
@@ -464,24 +481,20 @@ static NSRect focusArea(const Tile &tile, NSRect bounds) {
 - (void)focusMenuItem:(NSMenuItem *)sender {
     [self focusTileAt:[sender.representedObject pointValue]];
 }
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
-    if (self.app.moving || self.window.attachedSheet || sender.draggingSource == self ||
-        !(sender.draggingSourceOperationMask & NSDragOperationCopy))
-        return NSDragOperationNone;
+- (NSURL *)droppedURL:(id<NSDraggingInfo>)sender {
+    if (self.app.moving || self.window.attachedSheet) return nil;
     NSArray<NSURL *> *urls =
         [sender.draggingPasteboard readObjectsForClasses:@[ NSURL.class ]
                                                  options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
-    return urls.count == 1 && urls.firstObject.hasDirectoryPath ? NSDragOperationCopy : NSDragOperationNone;
+    return urls.count == 1 ? urls.firstObject : nil;
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return [self droppedURL:sender] ? NSDragOperationCopy : NSDragOperationNone;
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    if (![self draggingEntered:sender]) return NO;
-    readDraggedFiles(sender, ^(NSArray<SPNode *> *items, NSString *problem) {
-        if (!self.app.moving && !self.window.attachedSheet && !problem && items.count == 1 &&
-            items.firstObject.folder)
-            [self.app start:items.firstObject.url];
-        else
-            NSBeep();
-    });
+    NSURL *url = [self droppedURL:sender];
+    if (!url) return NO;
+    [self.app application:NSApp openURLs:@[ url ]];
     return YES;
 }
 @end

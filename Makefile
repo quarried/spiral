@@ -1,6 +1,7 @@
-VERSION = 2.1.1
+VERSION = 2.2
 CXXFLAGS ?= -O2
 FLAGS = -std=c++17 -Wall -Wextra -mmacosx-version-min=12.0 -Isrc -Isrc/core $(CXXFLAGS)
+TESTS = tests/core.cpp tests/mac.mm
 CORE = $(wildcard src/core/*.cpp)
 HEADERS = $(wildcard src/*.hpp src/*/*.hpp)
 APP_SOURCES = $(wildcard src/*/*.mm)
@@ -18,9 +19,8 @@ BUNDLE = Spiral.app
 APP = $(BUNDLE)/Contents
 BIN = $(APP)/MacOS/spiral
 OBJCFLAGS = -fobjc-arc
-APPLIBS = -framework Foundation -framework UniformTypeIdentifiers -framework NetFS -framework CoreServices \
-          -framework CoreGraphics -framework ImageIO -framework AppKit -framework QuartzCore \
-          -framework Quartz -framework QuickLookThumbnailing
+APPLIBS = -framework Foundation -framework UniformTypeIdentifiers -framework CoreServices \
+          -framework CoreGraphics -framework AppKit -framework QuartzCore -framework Quartz
 SIGN_IDENTITY ?= -
 ARCHIVE = dist/Spiral-$(VERSION)-macOS-universal.zip
 
@@ -36,16 +36,16 @@ $(APP)/_CodeSignature/CodeResources: $(BIN) $(APP)/Resources/Spiral.icns $(APP)/
 # Universal builds cannot emit a single dependency file for both target architectures.
 ifeq ($(ARCHFLAGS),)
 DEPS = -MMD -MP -MF $@.d
--include $(addsuffix .d,$(APP_OBJECTS) $(OBJDIR)/src/main.mm.o)
+-include $(addsuffix .d,$(APP_OBJECTS) $(OBJDIR)/src/main.mm.o $(call objects,$(TESTS)))
 else
 ALL_HEADERS = $(HEADERS)
 endif
 
-$(OBJDIR)/%.cpp.o: %.cpp $(ALL_HEADERS) Makefile build/flags
+$(OBJDIR)/%.cpp.o: %.cpp $(ALL_HEADERS) Makefile $(OBJDIR)/flags
 	@mkdir -p $(@D)
 	$(CXX) $(FLAGS) $(ARCHFLAGS) $(DEPS) -c $< -o $@
 
-$(OBJDIR)/%.mm.o: %.mm $(ALL_HEADERS) Makefile build/flags
+$(OBJDIR)/%.mm.o: %.mm $(ALL_HEADERS) Makefile $(OBJDIR)/flags
 	@mkdir -p $(@D)
 	$(CXX) $(FLAGS) $(OBJCFLAGS) $(ARCHFLAGS) $(DEPS) -c $< -o $@
 
@@ -67,7 +67,8 @@ run: all
 
 release:
 	@mkdir -p build
-	@stage=$$(mktemp -d build/release.XXXXXXXX) && \
+	@set -e; stage=$$(mktemp -d build/release.XXXXXXXX); \
+	    trap 'rm -rf "$$stage"' EXIT; \
 	    $(MAKE) mac-archive BUNDLE="$$stage/Spiral.app" ARCHFLAGS="-arch arm64 -arch x86_64"
 
 .PHONY: mac-archive
@@ -89,17 +90,18 @@ endif
 .PHONY: force
 force:
 
-build/flags: force
-	@mkdir -p build
-	@printf '%s\n' '$(CXX) $(FLAGS) $(OBJCFLAGS) $(ARCHFLAGS)' > $@.tmp
-	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+$(OBJDIR)/flags: force
+	@mkdir -p $(@D)
+	@set -e; tmp=$$(mktemp "$@.XXXXXXXX"); \
+	    printf '%s\n' '$(CXX) $(FLAGS) $(OBJCFLAGS) $(ARCHFLAGS)' > "$$tmp"; \
+	    if cmp -s "$$tmp" $@; then rm "$$tmp"; else mv "$$tmp" $@; fi
 
 source:
 	@mkdir -p dist
 	COPYFILE_DISABLE=1 tar --format=ustar $(TAR_OWNER) --numeric-owner -czf $(SOURCE) \
 	    Makefile .clang-format .gitignore README.md LICENSE CHANGELOG.md .github/workflows/ci.yml \
 	    assets/Info.plist assets/Spiral.icns assets/spiral.svg \
-	    .github/images/disk-map.png site/index.php site/install.sh $(SOURCES)
+	    .github/images/disk-map.png site/index.php site/install.sh tests/install.sh $(SOURCES) $(TESTS)
 	cd dist && $(SHA256) $(notdir $(SOURCE)) > $(notdir $(SOURCE)).sha256
 
 version:
@@ -114,15 +116,36 @@ site: source
 	cd dist && $(SHA256) $(notdir $(SITE_ZIP)) > $(notdir $(SITE_ZIP)).sha256
 	cd dist && $(SHA256) $(notdir $(SITE)) > $(notdir $(SITE)).sha256
 
+.PHONY: test test-core test-ui test-startup test-install
+test: test-core test-ui
+
+test-core: $(OBJDIR)/tests/core
+	$<
+
+test-ui: $(OBJDIR)/tests/mac
+	$<
+
+test-startup: $(OBJDIR)/tests/mac
+	$< --startup
+
+test-install:
+	sh tests/install.sh
+
+$(OBJDIR)/tests/core: $(call objects,$(CORE)) $(OBJDIR)/tests/core.cpp.o
+	$(CXX) $(FLAGS) $^ -framework CoreServices -o $@
+
+$(OBJDIR)/tests/mac: $(APP_OBJECTS) $(OBJDIR)/tests/mac.mm.o
+	$(CXX) $(FLAGS) $(OBJCFLAGS) $^ $(APPLIBS) -o $@
+
 # Developer checks are independent of the installer and release toolchain.
 .PHONY: format lint analyze
 TOOLBIN = $(if $(wildcard build/tools/bin/clang-format),build/tools/bin/)
 format:
-	$(TOOLBIN)clang-format -i $(SOURCES)
+	$(TOOLBIN)clang-format -i $(SOURCES) $(TESTS)
 
 lint:
-	$(TOOLBIN)clang-format --dry-run --Werror $(SOURCES)
-	$(TOOLBIN)shellcheck site/install.sh
+	$(TOOLBIN)clang-format --dry-run --Werror $(SOURCES) $(TESTS)
+	$(TOOLBIN)shellcheck site/install.sh tests/install.sh
 	sh -n site/install.sh
 	php -l site/index.php
 

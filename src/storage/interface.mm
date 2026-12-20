@@ -1,5 +1,4 @@
 #import "storage/analyzer_private.hpp"
-#import "app/application.hpp"
 #include "viewport.hpp"
 
 @implementation SPAnalyzer (Interface)
@@ -20,34 +19,38 @@
         NSMenuItem *item = command(bar, name, nil, @"", nil);
         return item.submenu = [[NSMenu alloc] initWithTitle:name];
     };
-    if (self.browser)
-        command(bar, @"Spiral", nil, @"", nil).submenu = self.browser.applicationMenu;
-    else {
-        NSMenu *app = section(@"Spiral");
-        command(app, @"About Spiral", @selector(orderFrontStandardAboutPanel:), @"", NSApp);
-        command(app, @"Quit Spiral", @selector(terminate:), @"q", NSApp);
-    }
+    NSMenu *app = section(@"Spiral");
+    command(app, @"About Spiral", @selector(orderFrontStandardAboutPanel:), @"", NSApp);
+    [app addItem:NSMenuItem.separatorItem];
+    command(app, @"Settings…", @selector(settings:), @",", self);
+    [app addItem:NSMenuItem.separatorItem];
+    NSMenu *services = [[NSMenu alloc] initWithTitle:@"Services"];
+    command(app, @"Services", nil, @"", nil).submenu = services;
+    NSApp.servicesMenu = services;
+    [app addItem:NSMenuItem.separatorItem];
+    command(app, @"Hide Spiral", @selector(hide:), @"h", NSApp);
+    command(app, @"Hide Others", @selector(hideOtherApplications:), @"h", NSApp).keyEquivalentModifierMask =
+        NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    command(app, @"Show All", @selector(unhideAllApplications:), @"", NSApp);
+    [app addItem:NSMenuItem.separatorItem];
+    command(app, @"Quit Spiral", @selector(terminate:), @"q", NSApp);
     NSMenu *file = section(@"File");
-    if (self.browser) {
-        NSMenu *browser = [self.browser menuWithKeys:@[ @"window", @"tab", @"-" ]];
-        for (NSMenuItem *item in browser.itemArray) [file addItem:item.copy];
-    }
-    command(file, @"Open Folder…", @selector(pick:), @"o", self);
+    command(file, @"Scan Folder…", @selector(pick:), @"o", self);
     command(file, @"Scan Home Folder", @selector(home:), @"", self);
     command(file, @"Scan Startup Disk", @selector(disk:), @"", self);
     command(file, @"Rescan", @selector(refresh:), @"r", self);
     command(file, @"Full Rescan", @selector(fullRefresh:), @"r", self).keyEquivalentModifierMask =
         NSEventModifierFlagCommand | NSEventModifierFlagShift;
-    if (self.findDuplicates) command(file, @"Find Duplicates…", @selector(duplicates:), @"", self);
+    command(file, @"Find Duplicates…", @selector(duplicates:), @"", self);
     command(file, @"Stop Scan", @selector(stop:), @".", self);
     [file addItem:NSMenuItem.separatorItem];
     command(file, @"Export Disk Usage…", @selector(exportUsage:), @"e", self).keyEquivalentModifierMask =
         NSEventModifierFlagCommand | NSEventModifierFlagShift;
-    if (self.browser) command(file, @"Compare with Report…", @selector(compareUsage:), @"", self);
+    command(file, @"Compare with Report…", @selector(compareUsage:), @"", self);
     [file addItem:NSMenuItem.separatorItem];
     command(file, @"Quick Look", @selector(preview:), @"", self);
-    if (self.browser) command(file, @"Get Info", @selector(getInfo:), @"i", self);
-    command(file, @"Show in Spiral", @selector(reveal:), @"f", self).keyEquivalentModifierMask =
+    command(file, @"Storage Details", @selector(getInfo:), @"i", self);
+    command(file, @"Reveal in Finder", @selector(reveal:), @"f", self).keyEquivalentModifierMask =
         NSEventModifierFlagCommand | NSEventModifierFlagShift;
     command(file, @"Move to Trash…", @selector(trash:), @"\b", self);
     [file addItem:NSMenuItem.separatorItem];
@@ -97,24 +100,26 @@
     command(win, @"Zoom", @selector(performZoom:), @"", nil);
     [win addItem:NSMenuItem.separatorItem];
     command(win, @"Bring All to Front", @selector(arrangeInFront:), @"", NSApp);
-    self.diskMenu = bar;
+    self.diskMenu = NSApp.mainMenu = bar;
+    NSApp.windowsMenu = win;
 }
 - (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)bar {
     return @[
         NSToolbarToggleSidebarItemIdentifier, @"open", NSToolbarSidebarTrackingSeparatorItemIdentifier, @"back",
-        @"forward", @"up", NSToolbarFlexibleSpaceItemIdentifier, @"color", @"refresh", @"duplicates", @"trash"
+        @"forward", @"up", NSToolbarFlexibleSpaceItemIdentifier, @"measure", @"color", @"refresh", @"duplicates",
+        @"trash"
     ];
 }
 - (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)bar {
     return [[self toolbarDefaultItemIdentifiers:bar]
-        arrayByAddingObjectsFromArray:@[ @"measure", @"export", @"info" ]];
+        arrayByAddingObjectsFromArray:@[ @"export", @"compare", @"info" ]];
 }
 - (NSToolbarItem *)toolbar:(NSToolbar *)bar
         itemForItemIdentifier:(NSString *)ident
     willBeInsertedIntoToolbar:(BOOL)flag {
     NSArray *spec = @{
         @"open" : @[
-            @"Open Folder", @"folder.badge.plus", @"Choose a folder to scan (⌘O).",
+            @"Scan Folder", @"folder.badge.plus", @"Choose a folder to scan (⌘O).",
             NSStringFromSelector(@selector(pick:))
         ],
         @"back" : @[ @"Back", @"chevron.left", @"Go back (⌘[).", NSStringFromSelector(@selector(back:)) ],
@@ -125,16 +130,21 @@
             NSStringFromSelector(@selector(up:))
         ],
         @"refresh" : @[
-            @"Rescan", @"arrow.clockwise", @"Measure this folder again (⌘R).",
+            @"Rescan", @"arrow.clockwise", @"Update the scan (⌘R). Use ⇧⌘R to read every folder again.",
             NSStringFromSelector(@selector(refresh:))
         ],
         @"info" : @[
-            @"Get Info", @"info.circle", @"Inspect the selected item or the current folder (⌘I).",
+            @"Storage Details", @"info.circle",
+            @"Compare allocated and logical sizes for the selection or current folder (⌘I).",
             NSStringFromSelector(@selector(getInfo:))
         ],
         @"export" : @[
             @"Export Disk Usage", @"square.and.arrow.up", @"Save a CSV containing both measurements.",
             NSStringFromSelector(@selector(exportUsage:))
+        ],
+        @"compare" : @[
+            @"Compare with Report", @"chart.bar", @"Compare this folder with an earlier scan.",
+            NSStringFromSelector(@selector(compareUsage:))
         ],
         @"duplicates" : @[
             @"Find Duplicates", @"doc.on.doc", @"Review identical files in this folder.",
@@ -202,9 +212,14 @@
     [self.map setNeedsDisplay:YES];
 }
 - (BOOL)enabled:(SEL)a {
-    if (self.detached && (a == @selector(preview:) || a == @selector(getInfo:) || a == @selector(reveal:) ||
-                          a == @selector(duplicates:) || a == @selector(measure:) || a == @selector(refresh:) ||
-                          a == @selector(fullRefresh:) || a == @selector(compareUsage:)))
+    if (_duplicateReview &&
+        (a == @selector(pick:) || a == @selector(home:) || a == @selector(disk:) || a == @selector(duplicates:) ||
+         a == @selector(measure:) || a == @selector(refresh:) || a == @selector(fullRefresh:) ||
+         a == @selector(exportUsage:) || a == @selector(compareUsage:)))
+        return NO;
+    if (self.detached && (a == @selector(preview:) || a == @selector(reveal:) || a == @selector(duplicates:) ||
+                          a == @selector(measure:) || a == @selector(refresh:) || a == @selector(fullRefresh:) ||
+                          a == @selector(compareUsage:)))
         return NO;
     if (a == @selector(measure:)) return !self.moving && !_progress && !_report && !self.window.attachedSheet;
     if (a == @selector(saveFilter:)) return folder && self.search.stringValue.length && !self.moving;
@@ -216,32 +231,46 @@
     if (a == @selector(zoomMapIn:))
         return folder && folder->bytes && !self.moving && self.map.zoom < MapViewport::maximum;
     if (a == @selector(zoomMapOut:) || a == @selector(fitMap:)) return folder && self.map.zoom > 1 && !self.moving;
-    if (a == @selector(preview:)) return selection && !self.moving;
-    if (a == @selector(back:)) return !_back.empty();
-    if (a == @selector(forward:)) return !_forward.empty();
+    if (a == @selector(preview:)) return selection && owner && !owner->isOffline(*selection) && !self.moving;
+    if (a == @selector(back:)) return folder && !_back.empty();
+    if (a == @selector(forward:)) return folder && !_forward.empty();
     if (a == @selector(root:)) return folder && folder->parent;
     if (a == @selector(showContainer:)) return selection && owner != folder;
-    if (a == @selector(duplicates:)) return self.findDuplicates && folder && !_progress && !self.moving;
-    if (a == @selector(find:)) return folder != nullptr;
+    if (a == @selector(duplicates:))
+        return folder && !_progress && !_report && !self.moving && !self.window.attachedSheet;
+    if (a == @selector(find:) || a == @selector(sidebar:)) return folder != nullptr;
     if (a == @selector(undoAction:) && self.search.currentEditor)
         return self.search.currentEditor.undoManager.canUndo;
-    if (a == @selector(restore:) || a == @selector(undoAction:)) return _undo.source && !self.moving && !_progress;
-    if (a == @selector(getInfo:)) return self.browser && folder && !highlight && !self.moving && !_progress;
+    if (a == @selector(restore:) || a == @selector(undoAction:))
+        return !_undo.empty() && !self.moving && !_progress && !_report;
+    if (a == @selector(getInfo:)) return folder && !highlight && !self.moving && !_progress;
     if (a == @selector(trash:)) return self.canTrashSelection && !self.search.currentEditor;
     if (a == @selector(refresh:) || a == @selector(fullRefresh:))
-        return self.rootURL && !_progress && !self.moving;
-    if (a == @selector(stop:)) return bool(_progress) || bool(_report);
+        return self.rootURL && !_progress && !_report && !self.moving;
+    if (a == @selector(stop:))
+        return (_verification && !_verification->cancel) ||
+               (_progress && !_progress->cancel && !_progress->committed()) ||
+               (_report && !_report->cancel && !_report->committed()) ||
+               (_duplicateReview && !_duplicateReview.cancelled);
     if (a == @selector(exportUsage:) || a == @selector(compareUsage:))
         return folder && !self.moving && !_progress && !_report && !self.window.attachedSheet;
     if (a == @selector(up:)) return folder && folder->parent;
     if (a == @selector(enter:)) return selection && selection->folder;
-    if (a == @selector(copyPath:) || a == @selector(reveal:)) return folder != nullptr;
-    if (a == @selector(pick:) || a == @selector(home:) || a == @selector(disk:)) return !self.moving;
+    if (a == @selector(copyPath:) || a == @selector(reveal:)) return folder && !highlight;
+    if (a == @selector(pick:) || a == @selector(home:) || a == @selector(disk:))
+        return !self.moving && !self.window.attachedSheet;
     return YES;
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    if (NSApp.keyWindow && NSApp.keyWindow != self.window && item.menu.supermenu) return NO;
-    if (item.action == @selector(stop:)) item.title = _report && !_progress ? @"Stop Report" : @"Stop Scan";
+    if (item.action == @selector(settings:)) return YES;
+    NSWindow *key = NSApp.keyWindow;
+    BOOL mainPreview =
+        [key isKindOfClass:QLPreviewPanel.class] && ((QLPreviewPanel *)key).dataSource == self.window;
+    if (key && key != self.window && !mainPreview && item.menu.supermenu && item.action != @selector(pick:) &&
+        item.action != @selector(home:) && item.action != @selector(disk:))
+        return NO;
+    if (item.action == @selector(stop:))
+        item.title = _verification ? @"Stop Checking" : _report && !_progress ? @"Stop Report" : @"Stop Scan";
     if (item.action == @selector(undoAction:))
         item.title = self.search.currentEditor ? @"Undo" : @"Undo Move to Trash";
     if (item.action == @selector(overlay:))

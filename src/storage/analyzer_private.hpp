@@ -3,7 +3,7 @@
 
 // The startup disk is scanned through its Data volume. Use the shorter
 // Finder path only when the two names still identify the very same object.
-inline NSURL *browserLocation(NSURL *url, NSString *identity) {
+inline NSURL *finderLocation(NSURL *url, NSString *identity) {
     static NSString *prefix = @"/System/Volumes/Data";
     if ([url.path hasPrefix:@"/System/Volumes/Data/"]) {
         NSURL *shorter =
@@ -21,33 +21,46 @@ struct TrashReceipt {
     NSString *restore() const;
 };
 
+struct History {
+    ViewState view;
+    NSString *query;
+    NSInteger panel;
+};
+
 @interface SPAnalyzer () {
     std::shared_ptr<Progress> _progress;
     std::shared_ptr<Progress> _report;
-    std::vector<const Directory *> _back, _forward;
+    std::shared_ptr<Progress> _verification;
+    NSProgress *_duplicateReview;
+    NSString *_previousSubtitle;
+    std::vector<History> _back, _forward;
     dispatch_queue_t _scans;
-    uint64_t _skipped;
-    TrashReceipt _undo;
+    std::vector<std::vector<TrashReceipt>> _undo;
     Settings _settings;
-    NSImageView *_logo;
+    NSURL *_incoming;
     dispatch_queue_t _logQueue;
     std::atomic<bool> _logging;
     ViewState _resuming;
     NSMutableSet<NSString *> *_pendingFolders;
+    NSMutableSet<NSString *> *_departedVolumes;
     Measure _measure;
     NSUInteger _selectionGeneration;
-    SPNode *_selectionDetails;
+    NSUInteger _openGeneration;
+    BOOL _openingPreview;
 }
 - (void)record:(NSString *)event detail:(NSString *)detail;
 - (void)error:(NSString *)message;
 - (void)home:(id)sender;
 - (void)disk:(id)sender;
 - (void)fullRefresh:(id)sender;
+- (void)showProgress:(const Progress &)progress;
+- (dispatch_queue_t)scanQueue;
 - (void)volumeLeft:(NSNotification *)notification;
 @end
 
 @interface SPAnalyzer (Window)
 - (void)buildWindow;
+- (void)showWelcome:(BOOL)visible;
 @end
 
 @interface SPAnalyzer (InterfacePrivate)
@@ -70,10 +83,13 @@ struct TrashReceipt {
 @interface SPAnalyzer (ActionsPrivate)
 - (void)root:(id)sender;
 - (void)updatePreview;
+- (void)closePreview;
 @end
 
+@class SPDuplicateFile;
 @interface SPAnalyzer (CleanupPrivate)
 - (void)undoAction:(id)sender;
+- (void)trashDuplicates:(NSArray<SPDuplicateFile *> *)items keeping:(NSArray<SPDuplicateFile *> *)keepers;
 @end
 
 @interface SPAnalyzer (Reports)

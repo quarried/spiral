@@ -1,5 +1,4 @@
 #import "storage/analyzer_private.hpp"
-#import "browser/drag.hpp"
 
 @implementation SPAnalyzer (Window)
 - (void)buildWindow {
@@ -10,7 +9,6 @@
     self.table.headerView = nil;
     self.table.rowHeight = 27;
     self.table.style = NSTableViewStyleInset;
-    configureFileDrag(self.table);
     [self.table setAccessibilityLabel:@"Files and storage usage"];
     self.table.intercellSpacing = NSMakeSize(0, 1);
     self.table.columnAutoresizingStyle = NSTableViewLastColumnOnlyAutoresizingStyle;
@@ -43,8 +41,9 @@
     self.panels.controlSize = NSControlSizeRegular;
     [self.panels setToolTip:@"Immediate contents, sorted by the selected size measure" forSegment:0];
     [self.panels setToolTip:@"Largest files in this folder and all subfolders" forSegment:1];
-    [self.panels setToolTip:@"Space used by extension. Select to highlight, double-click to browse files."
-                 forSegment:2];
+    [self.panels
+        setToolTip:@"Space used by extension. Select to highlight, double-click to isolate matching files."
+        forSegment:2];
     self.listSummary = [NSTextField labelWithString:@""];
     self.listSummary.font = [NSFont systemFontOfSize:11];
     self.listSummary.textColor = NSColor.secondaryLabelColor;
@@ -73,13 +72,12 @@
     canvas.view = content;
     NSView *strip = [NSView new];
     self.status = strip;
-    [content addSubview:self.map];
+    NSStackView *area = stack(@[ self.map, strip ], YES, 0);
+    [content addSubview:area];
+    area.translatesAutoresizingMaskIntoConstraints = NO;
     self.map.layer.cornerRadius = 11;
     self.map.layer.cornerCurve = kCACornerCurveContinuous;
     self.map.layer.masksToBounds = YES;
-    [content addSubview:self.status];
-    self.map.translatesAutoresizingMaskIntoConstraints = NO;
-    self.status.translatesAutoresizingMaskIntoConstraints = NO;
     self.location = [NSTextField labelWithString:@""];
     self.detail = [NSTextField labelWithString:@""];
     self.location.lineBreakMode = NSLineBreakByTruncatingMiddle;
@@ -102,7 +100,11 @@
     [self.zoomLevel.widthAnchor constraintGreaterThanOrEqualToConstant:58].active = YES;
     self.zoomControls = stack(@[ out, self.zoomLevel, in ], NO, 5);
     self.zoomControls.hidden = YES;
-    NSStackView *trailing = stack(@[ self.detail, self.zoomControls ], NO, 12);
+    self.stopVerification = [NSButton buttonWithTitle:@"Stop Checking" target:self action:@selector(stop:)];
+    self.stopVerification.controlSize = NSControlSizeSmall;
+    self.stopVerification.toolTip = @"Stop before moving more items to Trash (⌘.).";
+    self.stopVerification.hidden = YES;
+    NSStackView *trailing = stack(@[ self.detail, self.zoomControls, self.stopVerification ], NO, 12);
     [self.detail setContentCompressionResistancePriority:360
                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
     for (NSView *v in @[ self.location, trailing ]) {
@@ -111,13 +113,10 @@
     }
     NSLayoutGuide *safe = content.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [self.map.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6],
-        [self.map.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
-        [self.map.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
-        [self.map.bottomAnchor constraintEqualToAnchor:self.status.topAnchor],
-        [self.status.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-2],
-        [self.status.leadingAnchor constraintEqualToAnchor:self.map.leadingAnchor],
-        [self.status.trailingAnchor constraintEqualToAnchor:self.map.trailingAnchor],
+        [area.topAnchor constraintEqualToAnchor:safe.topAnchor constant:6],
+        [area.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8],
+        [area.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8],
+        [area.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-2],
         [self.status.heightAnchor constraintEqualToConstant:30],
         [self.location.leadingAnchor constraintEqualToAnchor:strip.leadingAnchor constant:6],
         [self.location.centerYAnchor constraintEqualToAnchor:strip.centerYAnchor],
@@ -132,6 +131,7 @@
     side.preferredThicknessFraction = .285;
     [self.split addSplitViewItem:side];
     NSSplitViewItem *overview = [NSSplitViewItem splitViewItemWithViewController:canvas];
+    overview.minimumThickness = 272;
     if (@available(macOS 26.0, *)) overview.automaticallyAdjustsSafeAreaInsets = YES;
     [self.split addSplitViewItem:overview];
     self.window = [[SPAnalyzerWindow alloc]
@@ -146,6 +146,7 @@
     self.window.releasedWhenClosed = NO;
     self.window.acceptsMouseMovedEvents = YES;
     self.window.delegate = self;
+    self.window.initialFirstResponder = self.map;
     self.window.title = @"Spiral";
     self.window.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
     self.window.titlebarAppearsTransparent = YES;
@@ -158,72 +159,123 @@
     self.window.toolbar = bar;
     [self.window center];
     [self.window setFrameAutosaveName:@"Spiral"];
-    self.choose = [NSButton buttonWithTitle:@"Open Folder…" target:self action:@selector(pick:)];
-    _logo = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
-    [_logo setAccessibilityElement:NO];
-    [self.map addSubview:_logo];
-    _logo.translatesAutoresizingMaskIntoConstraints = NO;
-    self.choose.toolTip = @"Choose a folder to measure its files and map their allocated space (⌘O).";
-    self.spinner = [NSProgressIndicator new];
-    self.spinner.style = NSProgressIndicatorStyleSpinning;
-    self.spinner.controlSize = NSControlSizeSmall;
-    self.spinner.displayedWhenStopped = NO;
-    self.empty = [NSTextField labelWithString:@"No allocated files"];
-    self.empty.textColor = NSColor.secondaryLabelColor;
-    for (NSView *v in @[ self.choose, self.spinner, self.empty ]) {
-        [self.map addSubview:v];
-        v.translatesAutoresizingMaskIntoConstraints = NO;
-        [NSLayoutConstraint activateConstraints:@[
-            [v.centerXAnchor constraintEqualToAnchor:self.map.centerXAnchor],
-            [v.centerYAnchor constraintEqualToAnchor:self.map.centerYAnchor constant:v == self.choose ? 43 : 0]
-        ]];
-    }
-    [NSLayoutConstraint activateConstraints:@[
-        [_logo.widthAnchor constraintEqualToConstant:82], [_logo.heightAnchor constraintEqualToConstant:82],
-        [_logo.centerXAnchor constraintEqualToAnchor:self.map.centerXAnchor],
-        [_logo.bottomAnchor constraintEqualToAnchor:self.choose.topAnchor constant:-8]
-    ]];
+    NSImageView *logo = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+    [logo setAccessibilityElement:NO];
+    [logo.widthAnchor constraintEqualToConstant:92].active = YES;
+    [logo.heightAnchor constraintEqualToConstant:92].active = YES;
+    self.freeSpace = label(@"", 12, YES);
+    self.freeSpace.alignment = NSTextAlignmentCenter;
+    self.usage = [NSProgressIndicator new];
+    self.usage.indeterminate = NO;
+    self.usage.controlSize = NSControlSizeSmall;
+    self.usage.maxValue = 1;
+    [self.usage setAccessibilityLabel:@"Startup disk space used"];
+    NSStackView *space = stack(@[ self.usage, self.freeSpace ], YES, 5);
+    self.startup = [NSButton buttonWithTitle:@"Scan Startup Disk" target:self action:@selector(disk:)];
+    self.startup.controlSize = NSControlSizeLarge;
+    self.startup.keyEquivalent = @"\r";
+    self.startup.toolTip = @"Measure the writable Data volume without downloading cloud-only items.";
     NSButton *home = [NSButton buttonWithTitle:@"Home Folder"
                                          image:symbol(@"house")
                                         target:self
                                         action:@selector(home:)];
-    NSButton *disk = [NSButton buttonWithTitle:@"Startup Disk"
-                                         image:symbol(@"internaldrive")
-                                        target:self
-                                        action:@selector(disk:)];
-    home.toolTip = @"Scan your home folder, including hidden files.";
-    disk.toolTip = @"Scan the writable Data volume. Protected items may be skipped.";
-    for (NSButton *button in @[ home, disk ]) {
-        button.controlSize = NSControlSizeSmall;
-        button.bezelStyle = NSBezelStyleInline;
-    }
-    self.shortcuts = [NSStackView stackViewWithViews:@[ home, disk ]];
-    self.shortcuts.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.map addSubview:self.shortcuts];
-    [self.shortcuts.topAnchor constraintEqualToAnchor:self.choose.bottomAnchor constant:12].active = YES;
-    [self.shortcuts.centerXAnchor constraintEqualToAnchor:self.map.centerXAnchor].active = YES;
-    self.choose.controlSize = NSControlSizeLarge;
-    self.choose.bezelColor = NSColor.controlAccentColor;
+    NSButton *choose = [NSButton buttonWithTitle:@"Scan Folder…"
+                                           image:symbol(@"folder")
+                                          target:self
+                                          action:@selector(pick:)];
+    home.toolTip = @"Measure your home folder, including hidden files.";
+    choose.toolTip = @"Choose a folder or volume to scan (⌘O). You can also drop a folder here.";
+    NSStackView *shortcuts = stack(@[ home, choose ], NO, 10);
+    shortcuts.distribution = NSStackViewDistributionFillEqually;
+    NSStackView *welcome = [NSStackView stackViewWithViews:@[ logo, space, self.startup, shortcuts ]];
+    [self.startup.widthAnchor constraintEqualToAnchor:shortcuts.widthAnchor].active = YES;
+    [space.widthAnchor constraintEqualToAnchor:shortcuts.widthAnchor].active = YES;
+    welcome.orientation = NSUserInterfaceLayoutOrientationVertical;
+    welcome.alignment = NSLayoutAttributeCenterX;
+    welcome.spacing = 16;
+    [welcome setCustomSpacing:10 afterView:self.startup];
+    self.welcome = welcome;
+    self.spinner = [NSProgressIndicator new];
+    self.spinner.style = NSProgressIndicatorStyleSpinning;
+    self.spinner.controlSize = NSControlSizeSmall;
+    self.scanProgress = [NSProgressIndicator new];
+    self.scanProgress.indeterminate = NO;
+    self.scanProgress.controlSize = NSControlSizeSmall;
+    [self.scanProgress setAccessibilityLabel:@"Scan progress"];
+    auto *barWidth = [self.scanProgress.widthAnchor constraintEqualToConstant:240];
+    barWidth.priority = NSLayoutPriorityDefaultLow;
+    barWidth.active = YES;
+    self.scanCount = [NSTextField labelWithString:@""];
+    self.scanCount.font = [NSFont monospacedDigitSystemFontOfSize:15 weight:NSFontWeightMedium];
+    [self.scanCount setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                             forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.scanDetail = [NSTextField labelWithString:@""];
+    self.scanDetail.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
+    self.scanDetail.textColor = NSColor.secondaryLabelColor;
     self.cancel = [NSButton buttonWithTitle:@"Stop Scan" target:self action:@selector(stop:)];
-    [self.map addSubview:self.cancel];
-    self.cancel.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.cancel.centerXAnchor constraintEqualToAnchor:self.map.centerXAnchor].active = YES;
-    [self.cancel.topAnchor constraintEqualToAnchor:self.spinner.bottomAnchor constant:15].active = YES;
-    self.cancel.hidden = self.status.hidden = self.empty.hidden = YES;
-    self.split.splitViewItems.firstObject.collapsed = YES;
+    self.cancel.toolTip = @"Stop scanning (⌘. or Escape)";
+    NSStackView *busy = [NSStackView
+        stackViewWithViews:@[ self.scanCount, self.scanProgress, self.spinner, self.scanDetail, self.cancel ]];
+    busy.orientation = NSUserInterfaceLayoutOrientationVertical;
+    busy.alignment = NSLayoutAttributeCenterX;
+    busy.spacing = 8;
+    [busy setCustomSpacing:14 afterView:self.scanDetail];
+    busy.hidden = YES;
+    self.busy = busy;
+    self.empty = label(@"No allocated files", 13, YES);
+    for (NSView *v in @[ welcome, busy, self.empty ]) {
+        [self.map addSubview:v];
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+        [v.centerXAnchor constraintEqualToAnchor:self.map.centerXAnchor].active = YES;
+        [v.centerYAnchor constraintEqualToAnchor:self.map.centerYAnchor].active = YES;
+    }
+    [busy.widthAnchor constraintLessThanOrEqualToAnchor:self.map.widthAnchor constant:-16].active = YES;
+    self.cancel.hidden = self.scanCount.hidden = self.status.hidden = self.empty.hidden = YES;
     self.window.tabbingMode = NSWindowTabbingModeDisallowed;
+    [self showWelcome:YES];
+}
+- (void)showWelcome:(BOOL)visible {
+    self.welcome.hidden = !visible;
+    if (visible) {
+        self.window.toolbar.visible = NO;
+        auto disk = volumeSpace(startupDisk().fileSystemRepresentation);
+        self.usage.superview.hidden = !disk.capacity;
+        if (disk.capacity) {
+            self.usage.doubleValue = 1 - double(disk.available) / disk.capacity;
+            self.freeSpace.stringValue =
+                [NSString stringWithFormat:@"%@ free of %@", sizeText(disk.available), sizeText(disk.capacity)];
+            self.usage.toolTip = [NSString stringWithFormat:@"%@ used on the startup disk",
+                                                            share(disk.capacity - disk.available, disk.capacity)];
+        }
+        self.split.splitViewItems.firstObject.collapsed = YES;
+        [self.window makeFirstResponder:self.startup];
+    } else {
+        [self.window makeFirstResponder:self.map];
+    }
 }
 @end
 
 @implementation SPAnalyzerWindow
 - (BOOL)acceptsPreviewPanelControl:(QLPreviewPanel *)panel {
-    return YES;
+    return self.previewURL != nil;
 }
 - (void)beginPreviewPanelControl:(QLPreviewPanel *)panel {
     panel.dataSource = self;
+    panel.delegate = self;
 }
 - (void)endPreviewPanelControl:(QLPreviewPanel *)panel {
-    panel.dataSource = nil;
+    if (panel.dataSource == self) panel.dataSource = nil;
+    if (panel.delegate == self) panel.delegate = nil;
+    self.previewURL = nil;
+}
+- (BOOL)previewPanel:(QLPreviewPanel *)panel handleEvent:(NSEvent *)event {
+    if (event.type != NSEventTypeKeyDown || event.keyCode != 49 ||
+        (event.modifierFlags &
+         (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)))
+        return NO;
+    self.previewURL = nil;
+    [panel orderOut:nil];
+    return YES;
 }
 - (NSInteger)numberOfPreviewItemsInPreviewPanel:(QLPreviewPanel *)panel {
     return self.previewURL ? 1 : 0;

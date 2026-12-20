@@ -98,7 +98,7 @@ Tint age(const Entry &e, bool modified, int64_t now) {
 
 Tint cleanup(const Directory &dir, const Entry &e, int64_t now) {
     constexpr Tint none{0x465C68, "No cleanup hint"};
-    if (containsLinks(e) || (!e.folder && !e.regular) || (e.folder && e.folder->unread)) return none;
+    if (containsLinks(e) || (!e.folder && !e.regular) || !dir.fullyLocal(e)) return none;
     auto group = e.folder ? e.folder->cleanup : dir.cleanup;
     if (group == CleanupGroup::Protected) return none;
     const auto idle = now - std::max(e.modified, e.accessed);

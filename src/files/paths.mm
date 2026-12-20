@@ -2,7 +2,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-NSString *identityFor(dev_t device, ino_t inode, mode_t type) {
+static NSString *identityFor(dev_t device, ino_t inode, mode_t type) {
     return [NSString stringWithFormat:@"%d-%llu-%d", device, (unsigned long long)inode, type & S_IFMT];
 }
 NSString *fileIdentity(NSURL *url) {
@@ -19,35 +19,7 @@ NSString *directoryIdentity(NSURL *url) {
     return identityFor(st.st_dev, st.st_ino, st.st_mode);
 }
 
-BOOL outsideFolder(NSURL *source, NSURL *destinationFolder) {
-    struct stat origin{}, here{};
-    if (!source.fileSystemRepresentation || !destinationFolder.fileSystemRepresentation ||
-        lstat(source.fileSystemRepresentation, &origin))
-        return NO;
-    if (!S_ISDIR(origin.st_mode)) return YES;
-    constexpr int flags = O_SEARCH | O_DIRECTORY | O_CLOEXEC;
-    int fd = open(destinationFolder.fileSystemRepresentation, flags);
-    if (fd < 0) return NO;
-    bool outside = false;
-    if (!fstat(fd, &here)) {
-        for (int depth = 0; depth < PATH_MAX; ++depth) {
-            if (here.st_dev == origin.st_dev && here.st_ino == origin.st_ino) break;
-            int parent = openat(fd, "..", flags);
-            if (parent < 0) break;
-            close(fd);
-            fd = parent;
-            struct stat previous = here;
-            if (fstat(fd, &here)) break;
-            if (here.st_dev == previous.st_dev && here.st_ino == previous.st_ino) {
-                outside = true;
-                break;
-            }
-        }
-    }
-    close(fd);
-    return outside;
-}
-BOOL canRelocate(NSURL *url) {
+BOOL canTrashPath(NSURL *url) {
     static NSString *home = NSHomeDirectory();
     static NSSet *protectedPaths = [] {
         NSMutableSet *paths = [NSMutableSet setWithArray:@[
@@ -72,14 +44,14 @@ BOOL canRelocate(NSURL *url) {
         return NO;
     return ![protectedPaths containsObject:path] && ![home hasPrefix:[path stringByAppendingString:@"/"]];
 }
-BOOL canRelocateOnDisk(NSURL *url) {
-    if (!canRelocate(url)) return NO;
+static BOOL canTrashTarget(NSURL *url) {
+    if (!canTrashPath(url)) return NO;
     struct stat item{}, parent{};
-    if (lstat(url.fileSystemRepresentation, &item)) return NO;
+    if (lstat(url.fileSystemRepresentation, &item) || (item.st_flags & SF_DATALESS)) return NO;
     if (!S_ISDIR(item.st_mode)) return YES;
     char path[PATH_MAX];
     if (!realpath(url.fileSystemRepresentation, path) ||
-        !canRelocate(directoryURL([files() stringWithFileSystemRepresentation:path length:strlen(path)])))
+        !canTrashPath(directoryURL([files() stringWithFileSystemRepresentation:path length:strlen(path)])))
         return NO;
     if (stat(url.URLByDeletingLastPathComponent.fileSystemRepresentation, &parent) ||
         item.st_dev != parent.st_dev || item.st_ino == parent.st_ino)
@@ -96,45 +68,20 @@ BOOL canRelocateOnDisk(NSURL *url) {
 }
 BOOL isTrashLocation(NSURL *url) {
     if (!url.isFileURL) return NO;
-    static NSString *home = [NSHomeDirectory() stringByAppendingPathComponent:@".Trash"];
-    static NSString *contents = [home stringByAppendingString:@"/"];
-    static NSString *volume = [NSString stringWithFormat:@"/.Trashes/%u", getuid()];
-    static NSString *external = [volume stringByAppendingString:@"/"];
-    NSString *path = url.path;
-    if ([path hasPrefix:@"/System/Volumes/Data/"])
-        path = [path substringFromIndex:[@"/System/Volumes/Data" length]];
-    return [path isEqual:home] || [path hasPrefix:contents] || [path hasSuffix:volume] ||
-           [path containsString:external];
+    for (NSString *component in url.pathComponents) {
+        if ([component caseInsensitiveCompare:@".Trash"] == NSOrderedSame ||
+            [component caseInsensitiveCompare:@".Trashes"] == NSOrderedSame)
+            return YES;
+    }
+    return NO;
 }
 BOOL canTrashOnDisk(NSURL *url) {
-    if (!canRelocateOnDisk(url) || isTrashLocation(url)) return NO;
+    if (!canTrashTarget(url) || isTrashLocation(url)) return NO;
     char parent[PATH_MAX];
     if (!realpath(url.URLByDeletingLastPathComponent.fileSystemRepresentation, parent)) return NO;
     return !isTrashLocation(directoryURL([files() stringWithFileSystemRepresentation:parent
                                                                               length:strlen(parent)]));
 }
-BOOL validName(NSString *name) {
-    return name.length && ![name isEqual:@"."] && ![name isEqual:@".."] && ![name containsString:@"/"] &&
-           ![name containsString:[NSString stringWithFormat:@"%C", (unichar)0]] &&
-           [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] <= 255;
-}
-NSString *nextName(NSURL *folder, NSString *name, NSMutableSet<NSString *> *reserved) {
-    NSString *candidate = name;
-    NSString *ext = name.pathExtension;
-    for (NSUInteger i = 1; i < 10000; i++) {
-        NSString *key = candidate.precomposedStringWithCanonicalMapping.lowercaseString;
-        if (![reserved containsObject:key] && (!folder || !fileIdentity(childURL(folder, candidate)))) {
-            [reserved addObject:key];
-            return candidate;
-        }
-        candidate = [name.stringByDeletingPathExtension
-            stringByAppendingString:i == 1 ? @" copy"
-                                           : [NSString stringWithFormat:@" copy %lu", (unsigned long)i]];
-        if (ext.length) candidate = [candidate stringByAppendingPathExtension:ext];
-    }
-    return nil;
-}
-
 NSString *fileRevision(NSURL *url) {
     struct stat st{};
     if (!url.fileSystemRepresentation || lstat(url.fileSystemRepresentation, &st)) return nil;
@@ -144,15 +91,10 @@ NSString *fileRevision(NSURL *url) {
                                       st.st_mtimespec.tv_nsec];
 }
 
-FileVersion::FileVersion(const struct stat &info)
-    : device(info.st_dev), mode(info.st_mode), owner(info.st_uid), group(info.st_gid), inode(info.st_ino),
-      size(info.st_size), modified(info.st_mtimespec), changed(info.st_ctimespec) {}
-
-bool FileVersion::matches(const struct stat &now, bool renamed) const {
+bool sameVersion(const struct stat &a, const struct stat &b) {
     auto equal = [](timespec a, timespec b) { return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec; };
-    return device == now.st_dev && mode == now.st_mode && owner == now.st_uid && group == now.st_gid &&
-           inode == now.st_ino && size == now.st_size && equal(modified, now.st_mtimespec) &&
-           (renamed || equal(changed, now.st_ctimespec));
+    return a.st_dev == b.st_dev && a.st_mode == b.st_mode && a.st_ino == b.st_ino && a.st_size == b.st_size &&
+           equal(a.st_mtimespec, b.st_mtimespec) && equal(a.st_ctimespec, b.st_ctimespec);
 }
 
 NSError *posixError(int code) {

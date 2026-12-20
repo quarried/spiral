@@ -22,7 +22,13 @@ jobs:
       - run: command -v php || brew install php
       - run: python3 -m venv build/tools && build/tools/bin/pip install clang-format==23.1.5 shellcheck-py==0.12.0.1
       - run: make lint
+      - run: make -j 3 test CXXFLAGS="-O2 -Werror"
       - run: make -j 3 release CXXFLAGS="-O2 -Werror"
       - run: make site
       - run: cd dist && shasum -a 256 -c *.sha256
+      - name: Test installation from packaged source
+        run: |
+          mkdir -p build/source
+          tar -xzf dist/Spiral-*-source.tar.gz -C build/source
+          make -C build/source test-install
       - run: make analyze
