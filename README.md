@@ -3,7 +3,7 @@
   <h1>Spiral</h1>
   <p>A disk usage analyzer for macOS.</p>
 
-  [![CI](https://github.com/computatorium/spiral/actions/workflows/ci.yml/badge.svg)](https://github.com/computatorium/spiral/actions/workflows/ci.yml)
+  [![CI](https://github.com/quarried/spiral/actions/workflows/ci.yml/badge.svg)](https://github.com/quarried/spiral/actions/workflows/ci.yml)
   ![macOS 12+](https://img.shields.io/badge/macOS-12%2B-000000?logo=apple&logoColor=white)
   [![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 </div>
@@ -41,7 +41,7 @@ Open Spiral from `~/Applications`. The installer places the command in `~/.local
 ### From source
 
 ```sh
-git clone https://github.com/computatorium/spiral
+git clone https://github.com/quarried/spiral
 cd spiral
 sh site/install.sh
 ```
